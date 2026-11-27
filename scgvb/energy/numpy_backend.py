@@ -282,13 +282,15 @@ class SCWF_Energy:
                  spin_overlap_cutoff=1e-10, orbital_micro_iterations=0,
                  orbital_update='bfgs', spin_solver='canonical', orbital_overlap_cutoff=1e-10,
                  joint_correction=False, joint_correction_start=1, second_order=False,
-                 second_order_backend='analytic', **options):
+                 second_order_backend='analytic', second_order_metric_retry=False, **options):
         """Explicit method selection; the historical simultaneous solver is unchanged."""
         from scgvb.optimization.alternating import validate_options
         validate_options(optimization_method, spin_overlap_cutoff, orbital_micro_iterations,
                          orbital_update, spin_solver, orbital_overlap_cutoff, joint_correction, joint_correction_start)
         if type(second_order) is not bool:
             raise ValueError('second_order must be a boolean')
+        if type(second_order_metric_retry) is not bool:
+            raise ValueError('second_order_metric_retry must be a boolean')
         from scgvb.optimization.second_order import validate_backend
         validate_backend(second_order_backend)
         if second_order:
@@ -298,7 +300,8 @@ class SCWF_Energy:
                 orbital_micro_iterations=orbital_micro_iterations, orbital_update=orbital_update,
                 spin_solver=spin_solver, orbital_overlap_cutoff=orbital_overlap_cutoff,
                 joint_correction=joint_correction, joint_correction_start=joint_correction_start,
-                **options), dict(options, second_order_backend=second_order_backend))
+                **options), dict(options, second_order_backend=second_order_backend),
+                metric_retry=second_order_metric_retry)
         if getattr(self, '_second_order_context', None) is None:
             self.second_order_info = None
         if optimization_method == 'simultaneous':

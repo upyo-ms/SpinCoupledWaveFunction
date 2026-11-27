@@ -129,7 +129,7 @@ class AmplitudeDerivatives:
         return (*total, cancellation)
 
 
-def internal_curvature(amplitudes, C, Cs, apply_h):
+def internal_curvature(amplitudes, C, Cs, apply_h, *, metric_cutoff=METRIC_CUTOFF):
     """Physical Rayleigh Hessian, including second amplitude derivatives."""
     a, jacobian, second, cancellation = amplitudes(C, Cs)
     shape, p = a.shape, amplitudes.p
@@ -148,16 +148,17 @@ def internal_curvature(amplitudes, C, Cs, apply_h):
     hessian -= (np.outer(gradient, norm_gradient) + np.outer(norm_gradient, gradient))/norm
     normalized_jacobian = (j - np.outer(a, norm_gradient/(2*norm)))/np.sqrt(norm)
     return project_curvature(energy, gradient, hessian, normalized_jacobian,
-                             (a/np.sqrt(norm)).reshape(shape), cancellation)
+                             (a/np.sqrt(norm)).reshape(shape), cancellation, metric_cutoff=metric_cutoff)
 
 
-def project_curvature(energy, gradient, hessian, normalized_jacobian, ci, cancellation):
+def project_curvature(energy, gradient, hessian, normalized_jacobian, ci, cancellation, *,
+                      metric_cutoff=METRIC_CUTOFF):
     """Shared physical metric, redundancy cutoff and curvature projection."""
     if not all(np.isfinite(value).all() for value in
                (energy, gradient, hessian, normalized_jacobian, ci)):
         raise FloatingPointError('Nonfinite SCGVB response curvature')
     u, singular, vt = np.linalg.svd(normalized_jacobian, full_matrices=False)
-    keep = singular > max(singular[0]*np.sqrt(METRIC_CUTOFF), 1e-12)
+    keep = singular > max(singular[0]*np.sqrt(metric_cutoff), 1e-12)
     tangent = vt[keep].T / singular[keep]
     ht = np.einsum('ij,jb->ib', hessian, tangent, optimize=False)
     reduced = np.einsum('ia,ib->ab', tangent, ht, optimize=False)

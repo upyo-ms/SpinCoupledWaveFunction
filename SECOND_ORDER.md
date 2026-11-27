@@ -155,6 +155,36 @@ requested settings. Failed retries carry `second_order_fallback_info` on the
 Python exception; the CLI reports the retry status and the first failure.
 Automatic switching provides another recovery attempt, not guaranteed convergence.
 
+## Retry with a smaller metric cutoff
+
+Enable `second_order_metric_retry` to admit weaker directions when an
+electronic solve with second-order corrections stalls or exhausts its
+iterations.
+
+```toml
+[optimizer]
+second_order = true
+second_order_metric_retry = true
+```
+
+CLI `--second-order-metric-retry`. Python
+`calculate(..., second_order=True, second_order_metric_retry=True)`.
+The option is off by default and also applies when `second_order_fallback`
+activates second-order corrections.
+
+Each retry starts from the lowest-energy normalized state retained in the
+same electronic Hamiltonian. The relative metric cutoff starts at `1e-10`
+and is lowered to `1e-12`, `1e-14`, and `1e-16` as needed. The absolute
+singular-value floor, trust-region safeguards, and electronic convergence
+tests apply at each stage. The analytic and JAX curvature backends use the
+same cutoff sequence. Every new solve starts at the default cutoff. For
+core optimization, the policy applies to the internal SCGVB solve at each
+macro iteration, and the outer response uses its standard cutoff.
+
+The accepted solve records the effective cutoff and attempt history in
+`second_order_optimization`. The final error carries the history if every
+attempt fails.
+
 ## Internal correction
 
 All variations stay within the SCGVB parameterization `x = [C.ravel(), Cs]`.

@@ -52,7 +52,8 @@ def calculate(atom, basis='sto-3g', charge=0, multiplicity=1, unit='Angstrom',
               orbital_overlap_cutoff=1e-10, joint_correction=False, joint_correction_start=1,
               initial_spin_guess='uniform', initial_spin_overlap_cutoff=1e-10,
               determinant_size_profile='standard', allow_geometry_change=True, core_response=None,
-              second_order=None, second_order_fallback=False, second_order_backend='analytic'):
+              second_order=None, second_order_fallback=False, second_order_backend='analytic',
+              second_order_metric_retry=False):
     """Return JSON-compatible results. HF runs for HF guesses or active-space selection; no FCI optimization.
 
     C columns correspond to the nonorthogonal orbitals in PySCF's AO order;
@@ -66,6 +67,8 @@ def calculate(atom, basis='sto-3g', charge=0, multiplicity=1, unit='Angstrom',
     second_order_requested = second_order
     if type(second_order_fallback) is not bool:
         raise ValueError('second_order_fallback must be a boolean')
+    if type(second_order_metric_retry) is not bool:
+        raise ValueError('second_order_metric_retry must be a boolean')
     core_response = bool(second_order and optimize_core)
     if verbose is None:
         verbose = 0
@@ -159,6 +162,7 @@ def calculate(atom, basis='sto-3g', charge=0, multiplicity=1, unit='Angstrom',
                                  joint_correction_start=joint_correction_start)
         optimizer_options['second_order'] = second_order
         optimizer_options['second_order_backend'] = second_order_backend
+        optimizer_options['second_order_metric_retry'] = second_order_metric_retry
         from scgvb.optimization.convergence import optimize_electronic
         electronic_result, second_order, fallback_info = optimize_electronic(
             system, C, Cs, optimize_core=optimize_core, second_order=second_order,
@@ -195,6 +199,7 @@ def calculate(atom, basis='sto-3g', charge=0, multiplicity=1, unit='Angstrom',
                             second_order_requested=second_order_requested,
                             second_order_backend=second_order_backend,
                             second_order_fallback=second_order_fallback,
+                            second_order_metric_retry=second_order_metric_retry,
                             spin_overlap_cutoff=spin_overlap_cutoff if optimization_method == 'alternating' else None,
                             orbital_micro_iterations=orbital_micro_iterations if optimization_method == 'alternating' else None,
                             joint_correction=joint_correction,
@@ -326,6 +331,8 @@ def main(argv=None):
                         help='Curvature evaluation: analytic (default) or JAX autodiff; does not enable second-order corrections')
     parser.add_argument('--second-order-fallback', action=argparse.BooleanOptionalAction, default=False,
                         help='Retry electronic nonconvergence once with second-order corrections; default off')
+    parser.add_argument('--second-order-metric-retry', action=argparse.BooleanOptionalAction, default=False,
+                        help='Retry a stalled second-order solve with smaller metric cutoffs; default off')
     parser.add_argument('--inactive-mos', nargs='+', type=int, help='One-based doubly occupied HF MO indices')
     parser.add_argument('--active-mos', nargs='+', type=int, help='One-based HF MOs spanning the active optimization space, including virtuals')
     parser.add_argument('--check', action='store_true', help='Check size without optimization; active-space selection runs HF')
@@ -443,6 +450,7 @@ def main(argv=None):
             size['second_order'] = args.second_order
             size['second_order_backend'] = args.second_order_backend
             size['second_order_fallback'] = args.second_order_fallback
+            size['second_order_metric_retry'] = args.second_order_metric_retry
             size['core_response'] = bool(args.second_order and args.optimize_core)
             if args.second_order:
                 from scgvb.optimization.core_response import check_response_size
@@ -485,6 +493,7 @@ def main(argv=None):
                            core_gradient_tolerance=args.core_gradient_tolerance,
                            second_order=args.second_order, second_order_fallback=args.second_order_fallback,
                            second_order_backend=args.second_order_backend,
+                           second_order_metric_retry=args.second_order_metric_retry,
                            orbitals=args.orbitals, ao_electrons=args.ao_electrons, ao_threshold=args.ao_threshold, initial_json=args.initial_json,
                            diagnostics_dir=args.output.with_name(args.output.stem + '_diagnostics'),
                            optimization_method=args.optimization_method,

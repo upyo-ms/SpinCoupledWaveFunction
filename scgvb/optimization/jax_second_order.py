@@ -9,7 +9,7 @@ import numpy as np
 from math import comb
 from pyscf import ao2mo
 
-from scgvb.optimization.core_response import AmplitudeDerivatives, project_curvature
+from scgvb.optimization.core_response import METRIC_CUTOFF, AmplitudeDerivatives, project_curvature
 
 
 def curvature_model(system):
@@ -82,7 +82,7 @@ class JAXCurvature:
         self._reference = jax.jit(lambda x, params: rayleigh(x, params, 0.))
         self._evaluate = jax.jit(evaluate)
 
-    def evaluate(self, C, Cs, one, two):
+    def evaluate(self, C, Cs, one, two, *, metric_cutoff=METRIC_CUTOFF):
         import jax
         from scgvb.energy.stable_jax import hamiltonian_factors
 
@@ -102,4 +102,4 @@ class JAXCurvature:
         if not np.isfinite(cancellation) or cancellation > 1e8:
             raise FloatingPointError('SCGVB second-order wavefunction is too strongly cancelling for FP64 derivatives')
         return project_curvature(float(energy), gradient, hessian, jacobian,
-                                 ci.reshape(self.ci_shape), cancellation)
+                                 ci.reshape(self.ci_shape), cancellation, metric_cutoff=metric_cutoff)

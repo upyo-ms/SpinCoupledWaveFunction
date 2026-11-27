@@ -8,7 +8,11 @@ import numpy as np
 from pyscf import ao2mo, fci
 
 from scgvb.energy.determinants import make_ci_builder
-from scgvb.optimization.core_response import AmplitudeDerivatives, internal_curvature
+from scgvb.optimization.convergence import ElectronicConvergenceError, restart_candidate
+from scgvb.optimization.core_response import METRIC_CUTOFF, AmplitudeDerivatives, internal_curvature
+
+
+METRIC_RETRY_CUTOFFS = (METRIC_CUTOFF, 1e-12, 1e-14, 1e-16)
 
 
 def validate_backend(backend):
@@ -29,8 +33,9 @@ def resolve_option(second_order=None, core_response=None):
 
 class InternalCorrections:
     """One fixed Hamiltonian; no independent determinant coefficients are varied."""
-    def __init__(self, system, epsilon=1e-8, backend='analytic'):
+    def __init__(self, system, epsilon=1e-8, backend='analytic', *, metric_cutoff=METRIC_CUTOFF):
         self.system, self.epsilon = system, epsilon
+        self.metric_cutoff = metric_cutoff
         self.backend = validate_backend(backend)
         if backend == 'jax':
             from scgvb.optimization.jax_second_order import curvature_model
@@ -51,7 +56,7 @@ class InternalCorrections:
         self.h2 = fci.direct_spin1.absorb_h1e(one, two, n, self.electrons, .5)
         self.lowest = self.stationary = None
         self.info = dict(enabled=True, method=backend+'_safeguarded_newton',
-                         second_order_backend=backend,
+                         second_order_backend=backend, metric_relative_cutoff=metric_cutoff,
                          curvature_device=str(self.curvature.device) if backend == 'jax' else 'cpu',
                          initial_step_limit=8, refinement_step_limit=16,
                          accepted_steps=0, attempts=0, history=[])
@@ -94,9 +99,11 @@ class InternalCorrections:
             self.info['attempts'] += 1
             self.info['history'].append(record)
             try:
-                data = (self.curvature.evaluate(C, Cs, self.system.Hcore, self.system.JK)
-                        if self.backend == 'jax'
-                        else internal_curvature(self.amplitudes, C, Cs, self.apply_h))
+                data = (self.curvature.evaluate(C, Cs, self.system.Hcore, self.system.JK,
+                                                metric_cutoff=self.metric_cutoff)
+                        if self.backend == 'jax' else
+                        internal_curvature(self.amplitudes, C, Cs, self.apply_h,
+                                           metric_cutoff=self.metric_cutoff))
                 if not np.isfinite(data['gradient']).all():
                     raise FloatingPointError('Nonfinite second-order gradient')
                 ordinary = self.system.rayleigh_gradient(np.r_[C.ravel(), Cs])
@@ -184,7 +191,31 @@ class InternalCorrections:
         s.retained_optimization_states = dict(lowest_feasible=self.lowest, stationary_candidate=self.stationary)
 
 
-def optimize(system, C, Cs, run, options):
+def optimize(system, C, Cs, run, options, *, metric_retry=False):
+    """Run the existing solver with optional retries in a larger metric subspace."""
+    if not metric_retry:
+        return _optimize_once(system, C, Cs, run, options, METRIC_CUTOFF)
+
+    attempts = []
+    source = 'incoming'
+    for cutoff in METRIC_RETRY_CUTOFFS:
+        attempt = dict(metric_relative_cutoff=cutoff, restart_source=source)
+        attempts.append(attempt)
+        try:
+            result = _optimize_once(system, C, Cs, run, options, cutoff)
+        except ElectronicConvergenceError as error:
+            attempt.update(status='failed', error=str(error))
+            error.second_order_info['metric_cutoff_attempts'] = attempts.copy()
+            if cutoff == METRIC_RETRY_CUTOFFS[-1]:
+                raise
+            C, Cs, source = restart_candidate(system, C, Cs, error)
+        else:
+            attempt['status'] = 'converged'
+            system.second_order_info['metric_cutoff_attempts'] = attempts
+            return result
+
+
+def _optimize_once(system, C, Cs, run, options, cutoff):
     """Apply bounded corrections, then the requested existing solver."""
     epsilon = options.get('epsilon', 1e-8)
     if not np.isfinite(epsilon) or epsilon <= 0:
@@ -193,7 +224,8 @@ def optimize(system, C, Cs, run, options):
         count = options.get(name, 1000 if name == 'max_inner_iterations' else 50)
         if not isinstance(count, (int, np.integer)) or count < 1:
             raise ValueError('Iteration limits must be positive integers')
-    context = InternalCorrections(system, epsilon, backend=options.get('second_order_backend', 'analytic'))
+    context = InternalCorrections(system, epsilon, backend=options.get('second_order_backend', 'analytic'),
+                                  metric_cutoff=cutoff)
     system.second_order_info = context.info
     previous = getattr(system, '_second_order_context', None)
     system._second_order_context = context
