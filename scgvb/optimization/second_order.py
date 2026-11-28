@@ -240,7 +240,10 @@ def _optimize_once(system, C, Cs, run, options, cutoff):
         final = context.offer(result[1], result[2])
         context.merge_retained()
         if final['active_energy_hartree'] > context.lowest['active_energy_hartree']+1e-10:
-            raise RuntimeError('Second-order solve retained a lower feasible state; no converged energy is available')
+            context.info['retained_energy_gap_hartree'] = (final['active_energy_hartree']
+                                                           - context.lowest['active_energy_hartree'])
+            raise ElectronicConvergenceError(
+                'Second-order solve retained a lower feasible state; no converged energy is available')
         if final['physical_gradient_max_abs'] > 1e-6:
             raise RuntimeError('Second-order solve did not satisfy physical stationarity')
         return result

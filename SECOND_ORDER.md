@@ -158,8 +158,8 @@ Automatic switching provides another recovery attempt, not guaranteed convergenc
 ## Retry with a smaller metric cutoff
 
 Enable `second_order_metric_retry` to admit weaker directions when an
-electronic solve with second-order corrections stalls or exhausts its
-iterations.
+electronic solve with second-order corrections stalls, exhausts its
+iterations, or returns a candidate above a lower-energy retained state.
 
 ```toml
 [optimizer]
