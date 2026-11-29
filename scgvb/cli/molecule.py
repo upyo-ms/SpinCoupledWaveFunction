@@ -53,7 +53,7 @@ def calculate(atom, basis='sto-3g', charge=0, multiplicity=1, unit='Angstrom',
               initial_spin_guess='uniform', initial_spin_overlap_cutoff=1e-10,
               determinant_size_profile='standard', allow_geometry_change=True, core_response=None,
               second_order=None, second_order_fallback=False, second_order_backend='analytic',
-              second_order_metric_retry=False):
+              second_order_metric_retry=False, project_relaxable_core=False):
     """Return JSON-compatible results. HF runs for HF guesses or active-space selection; no FCI optimization.
 
     C columns correspond to the nonorthogonal orbitals in PySCF's AO order;
@@ -100,7 +100,8 @@ def calculate(atom, basis='sto-3g', charge=0, multiplicity=1, unit='Angstrom',
     if initial_json is not None:
         from scgvb.orbitals.restart import restart_orbitals
         space, restart_C, restart_Cs, restart_info = restart_orbitals(
-            mol, space, initial_json, allow_geometry_change=allow_geometry_change)
+            mol, space, initial_json, allow_geometry_change=allow_geometry_change,
+            project_relaxable_core=project_relaxable_core and optimize_core)
         restart = (restart_C, restart_Cs, restart_info)
     if optimize_core and (space is None or space.inactive.shape[1] == 0):
         raise ValueError('--optimize-core requires a nonempty inactive/core space')
@@ -163,12 +164,17 @@ def calculate(atom, basis='sto-3g', charge=0, multiplicity=1, unit='Angstrom',
         optimizer_options['second_order'] = second_order
         optimizer_options['second_order_backend'] = second_order_backend
         optimizer_options['second_order_metric_retry'] = second_order_metric_retry
-        from scgvb.optimization.convergence import optimize_electronic
-        electronic_result, second_order, fallback_info = optimize_electronic(
-            system, C, Cs, optimize_core=optimize_core, second_order=second_order,
-            second_order_fallback=second_order_fallback,
-            core_max_iterations=core_max_iterations, core_gradient_tolerance=core_gradient_tolerance,
-            optimizer_options=optimizer_options, verbose=verbose)
+        from scgvb.optimization.convergence import ElectronicConvergenceError, optimize_electronic
+        try:
+            electronic_result, second_order, fallback_info = optimize_electronic(
+                system, C, Cs, optimize_core=optimize_core, second_order=second_order,
+                second_order_fallback=second_order_fallback,
+                core_max_iterations=core_max_iterations, core_gradient_tolerance=core_gradient_tolerance,
+                optimizer_options=optimizer_options, verbose=verbose)
+        except ElectronicConvergenceError as exc:
+            if initialization.get('relaxable_core_projected'):
+                exc.retry_with_target_core = True
+            raise
         total, C, Cs, system, space, core_info = electronic_result
         core_response = bool(second_order and optimize_core)
     electronic, norm = system.calcEnergy(C, Cs)
@@ -288,7 +294,10 @@ def main(argv=None):
     parser.add_argument('--initial-json', type=Path, help='Saved SCGVB JSON; projects orbitals between bases and restores spin coefficients')
     parser.add_argument('--allow-geometry-change', action=argparse.BooleanOptionalAction, default=True,
                         help='Project initial-json onto the input geometry (default); --no-allow-geometry-change requires matching geometry')
-    parser.add_argument('--geometry-method', choices=('none', 'bobyqa', 'quasi-newton'), default='none')
+    parser.add_argument('--geometry-method', choices=('none', 'bobyqa', 'quasi-newton', 'transition-state', 'irc'), default='none')
+    parser.add_argument('--geometry-irc-direction', choices=('forward', 'reverse'), default='forward',
+                        help='Follow one sign of the transition mode; use a separate output for each branch')
+    parser.add_argument('--geometry-irc-step', type=float, default=.1, help='Maximum IRC step in Bohr sqrt(amu)')
     parser.add_argument('--geometry-coordinates', choices=('auto', 'dlc', 'tric', 'cartesian', 'symmetry'), default='auto')
     parser.add_argument('--geometry-symmetry-operations', action='append',
                         help='Repeat generators, e.g. --geometry-symmetry-operations=-x,y,z')
@@ -305,13 +314,19 @@ def main(argv=None):
     parser.add_argument('--geometry-bonds', nargs='+', help='Override automatic bonds, e.g. 1-2 2-3 (one-based)')
     parser.add_argument('--geometry-max-iterations', type=int, default=100)
     parser.add_argument('--geometry-max-evaluations', type=int, default=2000)
+    parser.add_argument('--geometry-workers', type=int, default=1,
+                        help='Processes for independent numerical derivative points; one GPU per worker with JAX GPU (default: 1)')
+    parser.add_argument('--geometry-worker-backend', choices=('local', 'slurm'), default='local',
+                        help='Launch GPU workers across a Slurm allocation (default: local)')
     parser.add_argument('--geometry-difference-step', type=float, default=1e-3, help='Central difference step in Bohr')
+    parser.add_argument('--geometry-curvature-tolerance', type=float, default=1e-5,
+                        help='Resolved nuclear Hessian eigenvalue threshold in Eh/Bohr^2 for transition-state searches')
     parser.add_argument('--geometry-gradient-tolerance', type=float, default=3e-4, help='RMS nuclear gradient in Eh/Bohr')
-    parser.add_argument('--geometry-energy-tolerance', type=float, default=1e-6, help='Quasi-Newton energy tolerance in Eh')
+    parser.add_argument('--geometry-energy-tolerance', type=float, default=1e-6, help='Gradient-based geometry energy tolerance in Eh')
     parser.add_argument('--geometry-step-tolerance', type=float, default=1.2e-3, help='RMS displacement tolerance in Angstrom')
     parser.add_argument('--geometry-trust-radius', type=float, default=0.1, help='Initial step radius in Angstrom')
     parser.add_argument('--geometry-max-radius', type=float, default=0.3, help='Maximum step/chart radius in Angstrom')
-    parser.add_argument('--geometry-final-radius', type=float, default=1e-4, help='BOBYQA final scaled coordinate radius in Angstrom')
+    parser.add_argument('--geometry-final-radius', type=float, default=1e-4, help='Final BOBYQA radius or saddle failure radius in Angstrom')
     parser.add_argument('--orbitals', nargs='+', help='MINAO target rows: 1 2px 2py A (roles A/I/F)')
     parser.add_argument('--ao-electrons', type=int, help='Assert selected active electron count')
     parser.add_argument('--ao-threshold', type=float, default=.2)
@@ -376,10 +391,16 @@ def main(argv=None):
                 final_radius=args.geometry_final_radius,
                 symmetry_operations=args.geometry_symmetry_operations, max_seconds=args.geometry_max_seconds,
                 freeze=args.geometry_freeze, set_values=args.geometry_set,
-                constraint_tolerance=args.geometry_constraint_tolerance)
+                constraint_tolerance=args.geometry_constraint_tolerance,
+                curvature_tolerance=args.geometry_curvature_tolerance, workers=args.geometry_workers,
+                backend=args.backend, device=args.device, irc_direction=args.geometry_irc_direction,
+                irc_step=args.geometry_irc_step, worker_backend=args.geometry_worker_backend)
         elif (args.geometry_restart_json is not None or args.geometry_symmetry_operations
-              or args.geometry_freeze or args.geometry_set):
-            raise ValueError('Geometry restart, symmetry and constraint options require geometry optimization')
+              or args.geometry_freeze or args.geometry_set or args.geometry_workers != 1
+              or args.geometry_worker_backend != 'local'):
+            raise ValueError('Geometry restart, symmetry, constraint and worker options require geometry optimization')
+        if args.geometry_method == 'irc' and args.initial_json is None:
+            raise ValueError('IRC requires the converged transition-state result via initial_json')
         from scgvb.optimization.alternating import validate_options
         validate_options(args.optimization_method, args.spin_overlap_cutoff, args.orbital_micro_iterations,
                          args.orbital_update, args.spin_solver, args.orbital_overlap_cutoff, args.joint_correction,
@@ -409,12 +430,13 @@ def main(argv=None):
             if ([requested.atom_symbol(i) for i in range(requested.natm)]
                     != [a[0] for a in check_restart['molecule']['atoms']]):
                 raise ValueError('Geometry restart requires the same atoms and atom order')
-            atom = check_restart['molecule']['atoms']
-            args.unit = 'Angstrom'
-            geometry_input = dict(source=str(args.geometry_restart_json.resolve()), format='scgvb_json',
-                selection='geometry_optimization.checkpoint.best_state.molecule.atoms',
-                source_coordinate_unit='Angstrom', input_coordinate_unit='Angstrom',
-                requested_geometry_input=geometry_input)
+            if args.geometry_method != 'irc':
+                atom = check_restart['molecule']['atoms']
+                args.unit = 'Angstrom'
+                geometry_input = dict(source=str(args.geometry_restart_json.resolve()), format='scgvb_json',
+                    selection='geometry_optimization.checkpoint.best_state.molecule.atoms',
+                    source_coordinate_unit='Angstrom', input_coordinate_unit='Angstrom',
+                    requested_geometry_input=geometry_input)
         inactive = None if args.inactive_mos is None else [i-1 for i in args.inactive_mos]
         active = None if args.active_mos is None else [i-1 for i in args.active_mos]
         if args.check:
@@ -427,8 +449,20 @@ def main(argv=None):
                     tolerance=args.geometry_constraint_tolerance, coordinates=args.geometry_coordinates,
                     symmetry_operations=args.geometry_symmetry_operations,
                     state=None if args.geometry_restart_json is None else saved['geometry_optimization'].get('constraints', []))
+                chart_mol = mol
+                chart_coordinates = args.geometry_coordinates
+                if args.geometry_method in ('transition-state', 'irc'):
+                    if chart_coordinates == 'auto':
+                        chart_coordinates = 'cartesian'
+                    state = (checkpoint.get('transition_state') if args.geometry_restart_json is not None
+                             and args.geometry_method == 'transition-state' else None)
+                    if state is not None:
+                        reference = state['chart']['reference_bohr']
+                        symbols = [mol.atom_symbol(i) for i in range(mol.natm)]
+                        chart_mol = build_molecule(list(zip(symbols, np.asarray(reference).reshape(-1, 3).tolist())),
+                                                   args.basis, args.charge, args.multiplicity, 'Bohr')
                 geometry_chart = GeometryCoordinates(
-                    mol, args.geometry_coordinates, bonds=args.geometry_bonds,
+                    chart_mol, chart_coordinates, bonds=args.geometry_bonds,
                     symmetry_operations=args.geometry_symmetry_operations, constraints=limits)
             from scgvb.orbitals.active_space import prepare_active_space
             space = prepare_active_space(mol, args.frozen_core, inactive, active, args.active_space, args.pi_electrons, args.pi_normal_mode, args.orbitals, args.ao_electrons, args.ao_threshold)
@@ -436,7 +470,8 @@ def main(argv=None):
                 from scgvb.orbitals.restart import restart_orbitals
                 space, _, _, restart_info = restart_orbitals(
                     mol, space, check_restart,
-                    allow_geometry_change=args.allow_geometry_change or args.geometry_method != 'none')
+                    allow_geometry_change=args.allow_geometry_change or args.geometry_method != 'none',
+                    project_relaxable_core=args.optimize_core and args.geometry_method != 'none')
             size = calculation_size(mol, space)
             if geometry_input is not None:
                 size['geometry_input'] = geometry_input
@@ -469,7 +504,17 @@ def main(argv=None):
             size['orbital_overlap_cutoff'] = args.orbital_overlap_cutoff if args.orbital_update == 'single_orbital' else None
             size['spin_solver'] = args.spin_solver if args.optimization_method == 'alternating' else None
             if args.geometry_method != 'none':
-                size['geometry_optimization'] = dict(method=args.geometry_method, **geometry_chart.metadata)
+                size['geometry_optimization'] = dict(method=args.geometry_method, workers=args.geometry_workers,
+                                                     worker_backend=args.geometry_worker_backend,
+                                                     **geometry_chart.metadata)
+            if args.geometry_method == 'irc':
+                from scgvb.optimization.irc import read_irc_start
+                irc_options = dict(energy_evaluation=args.energy_evaluation, optimize_core=args.optimize_core,
+                                   active_space=args.active_space, inactive_mos=inactive, active_mos=active,
+                                   frozen_core=args.frozen_core, orbitals=args.orbitals,
+                                   ao_threshold=args.ao_threshold, ao_electrons=args.ao_electrons,
+                                   pi_normal_mode=args.pi_normal_mode, pi_electrons=args.pi_electrons)
+                read_irc_start(mol, geometry_chart, args.initial_json, irc_options, args.geometry_curvature_tolerance)
             if args.energy_evaluation == 'determinant' or args.optimize_core:
                 from scgvb.energy.determinants import check_determinant_size
                 check_determinant_size(size['active_orbital_dimension'], size['active_electrons'], mol.spin, profile=args.determinant_size_profile)
@@ -518,7 +563,10 @@ def main(argv=None):
                 symmetry_operations=args.geometry_symmetry_operations,
                 restart_json=args.geometry_restart_json, max_seconds=args.geometry_max_seconds,
                 freeze=args.geometry_freeze, set_values=args.geometry_set,
-                constraint_tolerance=args.geometry_constraint_tolerance)
+                constraint_tolerance=args.geometry_constraint_tolerance,
+                curvature_tolerance=args.geometry_curvature_tolerance, workers=args.geometry_workers,
+                irc_direction=args.geometry_irc_direction, irc_step=args.geometry_irc_step,
+                worker_backend=args.geometry_worker_backend)
         if provenance is not None:
             result['input_file'] = provenance
         if geometry_input is not None:

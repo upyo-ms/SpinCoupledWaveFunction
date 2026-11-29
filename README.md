@@ -95,8 +95,15 @@ in the selected three-dimensional active basis, with two singlet spin-coupling
 functions. The active basis dimension is distinct from the number of SCGVB orbitals.
 
 Geometry optimization supports energy-only BOBYQA and an internal-coordinate quasi-Newton method with numerical gradients.
+Nuclear transition-state searches use RS-P-RFO, numerical energy Hessians and
+Bofill updates, with restartable derivative stencils and a final index-one
+curvature check. See [transition-state searches](GEOMETRY_OPTIMIZATION.md#transition-state-searches)
+and the [H + H2 example](examples/inputs/h3_exchange_transition_state.toml).
+IRC calculations follow a saved index-one TS in either direction. See
+[intrinsic reaction coordinates](GEOMETRY_OPTIMIZATION.md#intrinsic-reaction-coordinate)
+and the [fluoride and chloroethane SN2 and anti-E2 examples](F_CHLOROETHANE.md).
 Install `pip install -r requirements-geometry.txt` and select the method in the input's `[geometry]` section.
-Both methods support fixed Cartesian positions, distances, angles, and dihedrals
+BOBYQA and quasi-Newton support fixed Cartesian positions, distances, angles, and dihedrals
 using `geometry.freeze` and `geometry.set`; see [fixed degrees of freedom](GEOMETRY_OPTIMIZATION.md#fixed-positions-distances-angles-and-dihedrals).
 BOBYQA also supports point-symmetry generators that automatically reduce the
 geometry variables (D2h diborane has four), with atomic checkpointing and cached

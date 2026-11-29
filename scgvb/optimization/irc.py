@@ -1,0 +1,315 @@
+"""Mass-weighted steepest-descent paths from a saved SCGVB saddle."""
+import hashlib
+import json
+from collections.abc import Mapping
+from pathlib import Path
+
+import numpy as np
+from scipy.linalg import eigh
+from scipy.optimize import brentq
+
+from .convergence import ElectronicConvergenceError
+from .coordinates import BOHR
+from .transition_state import bofill_update, central_derivatives
+
+
+def read_irc_start(mol, chart, source, options, curvature_tolerance):
+    """Validate the saved saddle and express its Hessian in the IRC chart."""
+    if source is None:
+        raise ValueError('IRC requires a converged transition-state result via initial_json')
+    result = source if isinstance(source, Mapping) else json.loads(Path(source).read_text())
+    geom = result.get('geometry_optimization', {})
+    if geom.get('method') != 'transition-state' or not geom.get('converged') or not geom.get('hessian_exact'):
+        raise ValueError('IRC requires a converged transition state with a final numerical Hessian')
+    spec = result.get('molecule', {})
+    atoms = spec.get('atoms', [])
+    coordinates = np.asarray([position for _, position in atoms], dtype=float)
+    if spec.get('coordinate_unit') == 'Angstrom':
+        coordinates /= BOHR
+    elif spec.get('coordinate_unit') != 'Bohr':
+        raise ValueError('IRC source has an unknown coordinate unit')
+    if ([symbol for symbol, _ in atoms] != [mol.atom_symbol(i) for i in range(mol.natm)]
+            or coordinates.shape != (mol.natm, 3)
+            or not np.allclose(coordinates.ravel(), chart.reference, atol=1e-9, rtol=0)
+            or str(spec.get('basis')).lower() != str(mol.basis).lower()
+            or spec.get('charge') != mol.charge or spec.get('multiplicity') != mol.spin + 1):
+        raise ValueError('IRC geometry, atoms, basis, charge and multiplicity must match the saved TS')
+    core = result.get('core_optimization')
+    if bool(core) != bool(options.get('optimize_core')) or (core and not core.get('converged')):
+        raise ValueError('IRC core relaxation setting must match the saved TS')
+    _validate_electronic_model(mol, result, options)
+    saved_chart = (geom.get('checkpoint', {}).get('transition_state') or {}).get('chart') or {}
+    basis = np.asarray(saved_chart.get('cartesian_basis'), dtype=float)
+    hessian = np.asarray(geom.get('chart_hessian_hartree_per_bohr2'), dtype=float)
+    dimension = chart.dimension
+    if (dimension == 0 or basis.shape != (3 * mol.natm, dimension) or hessian.shape != (dimension, dimension)
+            or not np.isfinite(basis).all() or not np.isfinite(hessian).all()
+            or not np.allclose(hessian, hessian.T, atol=1e-10, rtol=0)):
+        raise ValueError('IRC Hessian and coordinate subspace must match the saved TS')
+    values = np.linalg.eigvalsh(hessian)
+    if values[0] >= -curvature_tolerance or np.any(values[1:] <= curvature_tolerance):
+        raise ValueError('IRC requires exactly one resolved negative curvature at the TS')
+    overlap = chart.cartesian_basis.T @ basis
+    # The TS chart was built before optimization. Re-express the Hessian in
+    # the vibrational complement at the saddle by removing rigid motions.
+    if (saved_chart.get('symmetry_operations') != chart.symmetry_operations
+            or np.linalg.svd(overlap, compute_uv=False)[-1] < .5):
+        raise ValueError('IRC coordinate subspace must match the saved TS')
+    inverse = np.linalg.inv(overlap)
+    return result, inverse.T @ hessian @ inverse
+
+
+def _validate_electronic_model(mol, result, options):
+    saved = result.get('calculation', {})
+    if saved.get('energy_evaluation', options.get('energy_evaluation')) != options.get('energy_evaluation'):
+        raise ValueError('IRC energy evaluator must match the saved TS')
+    space = result.get('active_space', {})
+    selection = options.get('active_space', 'full')
+    inactive = options.get('inactive_mos')
+    active = options.get('active_mos')
+    frozen_count = options.get('frozen_core', 0)
+    if selection == 'full' and (frozen_count or inactive is not None or active is not None):
+        selection = 'manual'
+    matches = space.get('selection', selection) == selection
+    if matches and selection == 'manual':
+        inactive = list(range(frozen_count)) if inactive is None else list(inactive)
+        active = [i for i in range(mol.nao_nr()) if i not in inactive] if active is None else list(active)
+        matches = (inactive == space.get('inactive_mos_zero_based') and active == space.get('active_mos_zero_based'))
+    elif matches and selection == 'ao':
+        from scgvb.orbitals.ao_space import ao_targets
+        _, assignments = ao_targets(mol, options.get('orbitals'))
+        key = lambda assignment: (assignment['atom'], assignment['orbital'], assignment['role'])
+        matches = (sorted(assignments, key=key) == sorted(space['ao_assignments'], key=key)
+                   and options.get('ao_threshold', .2) == space.get('ao_projection_threshold')
+                   and options.get('ao_electrons') in (None, space.get('active_electrons')))
+    elif matches and selection == 'pi':
+        matches = (options.get('pi_normal_mode', 'global') == space.get('pi_normal_mode')
+                   and options.get('pi_electrons') in (None, space.get('active_electrons')))
+    if not matches:
+        raise ValueError('IRC active-space selection must match the saved TS')
+
+
+def _mass_metric(xyz, basis, masses):
+    """Pull back the mass metric after removing rigid motion at xyz."""
+    root = np.sqrt(masses)
+    center = np.average(xyz, weights=masses[::3], axis=0)
+    axes = np.eye(3)
+    rigid = np.column_stack([np.tile(axis, len(xyz)) for axis in axes]
+                            + [np.cross(axis, xyz-center).ravel() for axis in axes])
+    left, singular, _ = np.linalg.svd(root[:, None] * rigid, full_matrices=False)
+    rigid = left[:, singular > singular[0]*1e-10]
+    weighted = root[:, None] * basis
+    weighted -= rigid @ (rigid.T @ weighted)
+    return weighted.T @ weighted
+
+
+def _quadratic_ball_step(hessian, gradient, radius, forward):
+    """Minimize a local quadratic in the ball around the IRC pivot."""
+    values, vectors = eigh(hessian)
+    projected = vectors.T @ gradient
+    if values[0] > 0:
+        unconstrained = -projected / values
+        if np.linalg.norm(unconstrained) < radius:
+            return vectors @ unconstrained
+    lower = max(0., -values[0])
+    denominators = values + lower
+    regular = denominators > 1e-14 * max(1., abs(values[-1]))
+    at_pole = np.divide(-projected, denominators, out=np.zeros_like(projected), where=regular)
+    if (np.linalg.norm(projected[~regular]) <= 1e-14 * max(1., np.linalg.norm(projected))
+            and np.linalg.norm(at_pole) <= radius):
+        if lower > 0:
+            subspace = vectors[:, ~regular]
+            direction = subspace.T @ forward
+            if not np.any(direction):
+                direction[0] = 1.
+            remainder = np.sqrt(max(0., radius**2 - at_pole @ at_pole))
+            at_pole[~regular] = remainder * direction / np.linalg.norm(direction)
+        return vectors @ at_pole
+
+    def residual(shift):
+        # The open lower bound can coincide with a pole in floating point.
+        with np.errstate(divide='ignore', invalid='ignore'):
+            terms = np.divide(projected, values + shift, out=np.zeros_like(projected), where=projected != 0)
+        return np.linalg.norm(terms) - radius
+
+    upper = lower + np.linalg.norm(projected)/radius + 1.
+    shift = brentq(residual, lower, upper, xtol=1e-15)
+    return vectors @ np.divide(-projected, values + shift, out=np.zeros_like(projected), where=projected != 0)
+
+
+def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
+               gradient_tolerance, curvature_tolerance, max_iterations):
+    """Follow one branch using a Gonzalez–Schlegel half-step pivot.
+
+    The local affine chart removes rigid motions using the mass metric at
+    each geometry. A quadratic model predicts a point whose gradient is
+    radial about the pivot. Real gradients verify and correct the prediction.
+    """
+    source, hessian = read_irc_start(mol, chart, evaluator.initial_state,
+                                   evaluator.options, curvature_tolerance)
+    source_digest = hashlib.sha256(json.dumps(source, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    settings = dict(source_sha256=source_digest, direction=direction, max_step_bohr_sqrt_amu=step,
+                    difference_step_bohr=difference_step, gradient_tolerance=gradient_tolerance,
+                    curvature_tolerance=curvature_tolerance)
+    state = evaluator.irc_state
+    if evaluator.best is not None:
+        if state is None or state.get('settings') != settings:
+            raise ValueError('IRC checkpoint has incompatible source, direction or integration settings')
+        chart.restore_state(state['chart'])
+    masses = np.repeat(mol.atom_mass_list(isotope_avg=True), 3)
+    if state is None:
+        metric = _mass_metric(mol.atom_coords(), chart.cartesian_basis, masses)
+        values, vectors = np.linalg.eigh(metric)
+        if np.any(values <= 0):
+            raise ValueError('IRC mass metric is singular')
+        metric_inverse_root = (vectors * values**-.5) @ vectors.T
+        center = dict(source)
+        center.pop('geometry_optimization')
+        evaluator.accept(chart.reference, center)
+        mass_hessian = metric_inverse_root @ hessian @ metric_inverse_root
+        _, modes = eigh(mass_hessian)
+        launch = modes[:, 0]
+        cartesian_launch = chart.cartesian_basis @ metric_inverse_root @ launch
+        # Choose a deterministic sign in Cartesian coordinates. Degenerate
+        # magnitudes are common at a symmetry-equivalent exchange saddle.
+        first = np.flatnonzero(abs(cartesian_launch) > .1 * np.max(abs(cartesian_launch)))[0]
+        launch *= np.sign(cartesian_launch[first]) * (1 if direction == 'forward' else -1)
+        state = dict(settings=settings, chart=chart.state(), metric_inverse_root=metric_inverse_root.tolist(),
+                     launch=launch.tolist(), position=np.zeros(chart.dimension).tolist(), gradient=None,
+                     next_step=step, left_saddle=False, points=[dict(iteration=0, distance_bohr_sqrt_amu=0.,
+                         energy_hartree=center['total_energy_hartree'], coordinates_bohr=chart.reference.tolist())])
+        evaluator.irc_state = state
+    else:
+        metric_inverse_root = np.asarray(state['metric_inverse_root'])
+    path_hessian = np.asarray(state.get('path_hessian', metric_inverse_root @ hessian @ metric_inverse_root))
+    integration_basis = chart.cartesian_basis @ metric_inverse_root
+    position = np.asarray(state['position'], dtype=float)
+    if not np.allclose(chart.to_cartesian(metric_inverse_root @ position), evaluator.best_coords,
+                       atol=1e-9, rtol=0):
+        raise ValueError('IRC checkpoint does not match the last accepted geometry')
+    evaluator.info.update(irc_direction=direction, irc_step_bohr_sqrt_amu=step,
+                          convergence_criterion='downhill_endpoint_projected_gradient',
+                          trajectory_selection='accepted_irc_points', irc_path=state['points'],
+                          iterations=state['points'][-1]['iteration'])
+    evaluator.save('running', 'IRC path point saved')
+
+    def derivatives(q):
+        result, gradient, _ = central_derivatives(evaluator, chart, metric_inverse_root @ q,
+                                                   difference_step, hessian=False)
+        return result, gradient
+
+    def retry_smaller_step(size, error):
+        reduced = .5 * size
+        if reduced < step/128:
+            raise error
+        state['next_step'] = reduced
+        message = f'IRC {direction} electronic solve failed; retrying with step {reduced:.8g}: {error}'
+        evaluator.save('running', message)
+        if evaluator.options.get('verbose'):
+            print(message, flush=True)
+        return reduced
+
+    def small_gradient(gradient):
+        cartesian = chart.cartesian_basis @ gradient
+        return (np.sqrt(np.mean(cartesian**2)) <= gradient_tolerance
+                and np.max(abs(cartesian)) <= 1.5*gradient_tolerance)
+
+    def metric_at(q):
+        xyz = chart.to_cartesian(metric_inverse_root @ q).reshape(-1, 3)
+        return _mass_metric(xyz, integration_basis, masses)
+
+    def downhill(gradient, metric):
+        force = -metric_inverse_root @ gradient
+        tangent = np.linalg.solve(metric, force)
+        return tangent / np.sqrt(force @ tangent)
+
+    def accept(q, result, gradient, next_step, updated_hessian):
+        nonlocal position, path_hessian
+        coords = chart.to_cartesian(metric_inverse_root @ q)
+        previous = state['points'][-1]
+        delta = q-position
+        segment = np.sqrt(delta @ metric_at(.5*(q+position)) @ delta)
+        length = previous['distance_bohr_sqrt_amu'] + float(segment)
+        evaluator.accept(coords, result)
+        position = q
+        path_hessian = updated_hessian
+        state.update(position=q.tolist(), gradient=gradient.tolist(), next_step=next_step,
+                     path_hessian=path_hessian.tolist())
+        if not small_gradient(gradient):
+            state['left_saddle'] = True
+        point = dict(iteration=len(state['points']), distance_bohr_sqrt_amu=length,
+                     energy_hartree=result['total_energy_hartree'], coordinates_bohr=coords.tolist(),
+                     nuclear_gradient_rms=float(np.sqrt(np.mean((chart.cartesian_basis @ gradient)**2))))
+        state['points'].append(point)
+        evaluator.info.update(iterations=point['iteration'], nuclear_gradient_rms=point['nuclear_gradient_rms'])
+        evaluator.save('running', 'IRC path point saved')
+        if evaluator.options.get('verbose'):
+            print(f"IRC {direction} {point['iteration']}: distance={length:.6f} "
+                  f"E={point['energy_hartree']:.12f} gradient={point['nuclear_gradient_rms']:.3e}", flush=True)
+
+    for _ in range(max_iterations):
+        reference_energy = evaluator.best['total_energy_hartree']
+        gradient = state['gradient']
+        size = state['next_step']
+        if gradient is None:
+            while True:
+                q = size * np.asarray(state['launch'])
+                try:
+                    point, trial_gradient = derivatives(q)
+                except ElectronicConvergenceError as error:
+                    size = retry_smaller_step(size, error)
+                else:
+                    break
+            if (point['total_energy_hartree'] >= reference_energy
+                    or (metric_inverse_root @ trial_gradient) @ q >= 0):
+                return evaluator.best, False, 'IRC launch did not descend along the transition mode'
+            accept(q, point, trial_gradient, size, path_hessian)
+            continue
+        gradient = np.asarray(gradient)
+        if state['left_saddle'] and small_gradient(gradient):
+            return evaluator.best, True, 'IRC endpoint satisfies the projected nuclear gradient tolerance'
+        metric = metric_at(position)
+        tangent = downhill(gradient, metric)
+        transform = np.linalg.solve(np.linalg.cholesky(metric).T, np.eye(chart.dimension))
+        mass_gradient = metric_inverse_root @ gradient
+        while size >= step/128:
+            radius = .5 * size
+            pivot = position + radius * tangent
+            forward = transform.T @ metric @ tangent
+            model = path_hessian
+            model_point, model_gradient = position, mass_gradient
+            accepted = False
+            electronic_error = None
+            for correction in range(4):
+                gradient_at_pivot = model_gradient + model @ (pivot-model_point)
+                radial = _quadratic_ball_step(transform.T @ model @ transform,
+                                              transform.T @ gradient_at_pivot, radius, forward)
+                q = pivot + transform @ radial
+                if np.linalg.norm(q-position) < 1e-12:
+                    break
+                try:
+                    point, trial_gradient = derivatives(q)
+                except ElectronicConvergenceError as error:
+                    electronic_error = error
+                    break
+                trial_mass_gradient = metric_inverse_root @ trial_gradient
+                model = bofill_update(model, q-model_point, trial_mass_gradient-model_gradient)
+                model_point, model_gradient = q, trial_mass_gradient
+                force = -transform.T @ trial_mass_gradient
+                norm_product = np.linalg.norm(force) * np.linalg.norm(radial)
+                aligned = norm_product > 0 and radial @ force >= .995 * norm_product
+                endpoint = state['left_saddle'] and small_gradient(trial_gradient)
+                on_sphere = np.linalg.norm(radial) >= radius * (1-1e-8)
+                if point['total_energy_hartree'] < reference_energy and (endpoint or (on_sphere and aligned)):
+                    next_step = min(step, size*1.5) if correction == 0 else size
+                    accept(q, point, trial_gradient, next_step, model)
+                    accepted = True
+                    break
+            if accepted:
+                break
+            size = retry_smaller_step(size, electronic_error) if electronic_error is not None else size * .5
+        else:
+            return evaluator.best, False, 'IRC step became too small before reaching a stationary endpoint'
+    if state['left_saddle'] and small_gradient(np.asarray(state['gradient'])):
+        return evaluator.best, True, 'IRC endpoint satisfies the projected nuclear gradient tolerance'
+    return evaluator.best, False, 'Maximum number of IRC path points reached'

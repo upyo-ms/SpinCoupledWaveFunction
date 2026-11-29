@@ -5,6 +5,8 @@ Every energy is a converged electronic solve at the trial geometry, including
 nuclear repulsion and inactive-space energy. Failed solves are never penalties.
 """
 from collections import OrderedDict
+from functools import partial
+from itertools import islice
 from pathlib import Path
 import json
 import tempfile
@@ -28,22 +30,47 @@ def validate_geometry_options(*, method, coordinates, max_iterations, max_evalua
                               difference_step, gradient_tolerance, energy_tolerance,
                               step_tolerance, trust_radius, max_radius, final_radius,
                               symmetry_operations=None, max_seconds=None,
-                              freeze=None, set_values=None, constraint_tolerance=1e-7):
+                              freeze=None, set_values=None, constraint_tolerance=1e-7,
+                              curvature_tolerance=1e-5, workers=1, backend='numpy', device=None,
+                              irc_direction='forward', irc_step=.1, worker_backend='local'):
     for name, entries in [('freeze', freeze), ('set', set_values)]:
         if entries is not None and (not isinstance(entries, (list, tuple))
                                     or not all(isinstance(v, str) and v.strip() for v in entries)):
             raise ValueError(f'geometry {name} must be a list of constraint strings')
     if not np.isfinite(constraint_tolerance) or constraint_tolerance <= 0:
         raise ValueError('constraint_tolerance must be finite and positive')
-    if method not in ('bobyqa', 'quasi-newton'):
-        raise ValueError('geometry method must be bobyqa or quasi-newton')
+    if method not in ('bobyqa', 'quasi-newton', 'transition-state', 'irc'):
+        raise ValueError('geometry method must be bobyqa, quasi-newton, transition-state or irc')
+    if type(workers) is not int or workers < 1:
+        raise ValueError('geometry workers must be a positive integer')
+    if worker_backend not in ('local', 'slurm'):
+        raise ValueError('geometry worker_backend must be local or slurm')
+    if worker_backend == 'slurm' and (workers < 2 or backend != 'jax' or device != 'gpu'):
+        raise ValueError('Slurm geometry workers require workers >= 2, backend="jax", and device="gpu"')
+    if workers > 1:
+        if method == 'bobyqa':
+            raise ValueError('geometry workers > 1 requires quasi-newton, transition-state or irc')
+        if backend == 'jax' and device not in ('cpu', 'gpu'):
+            raise ValueError('Parallel geometry with JAX requires explicit device="cpu" or "gpu"')
+        if device == 'gpu' and backend != 'jax':
+            raise ValueError('GPU geometry workers require the JAX backend')
     if coordinates not in ('auto', 'dlc', 'tric', 'cartesian', 'symmetry'):
         raise ValueError('Invalid geometry coordinate system')
     if coordinates == 'symmetry':
-        if method != 'bobyqa' or not symmetry_operations:
-            raise ValueError('Symmetry coordinates require BOBYQA and symmetry_operations')
+        if method not in ('bobyqa', 'transition-state', 'irc') or not symmetry_operations:
+            raise ValueError('Symmetry coordinates require BOBYQA, transition-state or IRC and symmetry_operations')
     elif symmetry_operations:
         raise ValueError('symmetry_operations require coordinates="symmetry"')
+    if method in ('transition-state', 'irc'):
+        if coordinates not in ('auto', 'cartesian', 'symmetry'):
+            raise ValueError('TS and IRC calculations require cartesian or symmetry coordinates (auto selects cartesian)')
+        if freeze or set_values:
+            raise ValueError('TS and IRC calculations require unconstrained cartesian or symmetry coordinates')
+    if method == 'irc':
+        if irc_direction not in ('forward', 'reverse'):
+            raise ValueError('IRC direction must be forward or reverse')
+        if not np.isfinite(irc_step) or irc_step <= 0:
+            raise ValueError('irc_step must be finite and positive')
     if max_seconds is not None and (not np.isfinite(max_seconds) or max_seconds <= 0):
         raise ValueError('geometry max_seconds must be finite and positive')
     for name, value in [('max_iterations', max_iterations), ('max_evaluations', max_evaluations)]:
@@ -51,7 +78,8 @@ def validate_geometry_options(*, method, coordinates, max_iterations, max_evalua
             raise ValueError(f'geometry {name} must be a positive integer')
     for name, value in [('difference_step', difference_step), ('gradient_tolerance', gradient_tolerance),
                         ('energy_tolerance', energy_tolerance), ('step_tolerance', step_tolerance),
-                        ('trust_radius', trust_radius), ('max_radius', max_radius), ('final_radius', final_radius)]:
+                        ('trust_radius', trust_radius), ('max_radius', max_radius), ('final_radius', final_radius),
+                        ('curvature_tolerance', curvature_tolerance)]:
         if not np.isfinite(value) or value <= 0:
             raise ValueError(f'geometry {name} must be finite and positive')
     if not final_radius < trust_radius <= max_radius:
@@ -61,10 +89,13 @@ def validate_geometry_options(*, method, coordinates, max_iterations, max_evalua
 class GeometryEvaluator:
     """Converged electronic evaluations with bounded cache and live checkpoints."""
     def __init__(self, mol, calculation_options, max_evaluations, *, calculator=None,
-                 output=None, provenance=None, signature=None, restart=None, max_seconds=None, constraints=None):
+                 output=None, provenance=None, signature=None, restart=None, max_seconds=None, constraints=None,
+                 retain_trials=True, workers=1, worker_backend='local'):
+        if worker_backend == 'slurm' and (calculator is not None or output is None):
+            raise ValueError('Slurm geometry requires the built-in calculator and an output on the shared filesystem')
         if calculator is None:
             from scgvb.cli.molecule import calculate
-            calculator = calculate
+            calculator = partial(calculate, project_relaxable_core=bool(calculation_options.get('optimize_core')))
         self.calculator = calculator
         self.symbols = [mol.atom_symbol(i) for i in range(mol.natm)]
         self.options = dict(calculation_options)
@@ -93,6 +124,17 @@ class GeometryEvaluator:
         self.cache_hits = 0
         self.pending = None
         self.bobyqa_state = None
+        self.transition_state = None
+        self.irc_state = None
+        self.retain_trials = retain_trials
+        self.workers = workers
+        self.worker_backend = worker_backend
+        self.pool = None
+        self.worker_gpus = []
+        if worker_backend == 'local' and workers > 1 and self.options.get('device') == 'gpu':
+            from .geometry_workers import visible_gpus
+            self.worker_gpus = visible_gpus(workers)
+        self.parallel_pending = {}
         self.signature = signature or model_signature(mol, self.options)
         saved = {} if restart is None else restart['geometry_optimization']
         previous = saved.get('checkpoint', {}).get('cache_directories', [])
@@ -112,6 +154,8 @@ class GeometryEvaluator:
             self.history = list(saved['evaluation_history'])
             self.structures = list(saved['best_structure_history'])
             self.bobyqa_state = saved['checkpoint'].get('bobyqa_state')
+            self.transition_state = saved['checkpoint'].get('transition_state')
+            self.irc_state = saved['checkpoint'].get('irc_state')
             self.cache[self.best_coords.tobytes()] = self.best
             self.validate_result(self.best)
             if self.constraints is not None and not self.constraints.satisfied(self.best_coords):
@@ -142,13 +186,13 @@ class GeometryEvaluator:
     def recover_best(self, coords, result):
         # A process can be killed after writing a point but before updating
         # the main checkpoint. Replaying that point must retain its improvement.
-        if self.feasible(coords) and (self.best is None or result['total_energy_hartree'] < self.best['total_energy_hartree']):
+        if self.retain_trials and self.feasible(coords) and (self.best is None or result['total_energy_hartree'] < self.best['total_energy_hartree']):
             self.best, self.best_coords = result, coords.copy()
             self.structures.append(dict(atoms=result['molecule']['atoms'],
                                         energy_hartree=result['total_energy_hartree']))
             self.save('running', 'Recovered cached best structure')
 
-    def evaluate(self, coords, *, reference=None, role='trial'):
+    def _lookup(self, coords, role):
         x = np.asarray(coords, dtype=float).ravel()
         if x.shape != (3 * len(self.symbols),) or not np.isfinite(x).all():
             raise ValueError('Invalid nuclear coordinates')
@@ -159,7 +203,7 @@ class GeometryEvaluator:
         if key in self.cache:
             self.cache.move_to_end(key)
             self.cache_hits += 1
-            return self.cache[key]
+            return x, feasible, self.cache[key]
         cached = self.disk_cache.load(x)
         if cached is not None:
             self.validate_result(cached)
@@ -168,25 +212,44 @@ class GeometryEvaluator:
                 self.cache.popitem(last=False)
             self.cache_hits += 1
             self.recover_best(x, cached)
-            return cached
+        return x, feasible, cached
+
+    def _begin(self, x, feasible, role, *, parallel=False):
         self.ensure_budget()
         if self.max_seconds is not None and time.monotonic() - self.started >= self.max_seconds:
             raise GeometryTimeLimit(f'Geometry wall-time budget ({self.max_seconds:g} seconds) exhausted')
-        seed = reference if reference is not None else self.best
-        if seed is None:
-            seed = self.initial_state
+        coordinates = x.tolist()
+        # Keep this decision across checkpoint restarts. A failed projected
+        # solve counts against the budget just like any other electronic solve.
+        target_core_retry = self.options.get('optimize_core') and any(
+            entry.get('retry_with_target_core') and entry['coordinates_bohr'] == coordinates
+            for entry in self.history)
+        options = dict(self.options, project_relaxable_core=False) if target_core_retry else self.options
         self.evaluations += 1
         start = time.monotonic()
         record = dict(evaluation=self.prior_evaluations + self.evaluations, role=role, success=False, feasible=feasible,
-                      coordinates_bohr=x.tolist())
-        self.pending = dict(record)
+                      coordinates_bohr=coordinates)
+        if target_core_retry:
+            record['initialization_retry'] = 'target_core'
+        if parallel:
+            self.parallel_pending[record['evaluation']] = dict(record)
+        else:
+            self.pending = dict(record)
         self.save('running', 'Electronic evaluation in progress')
         if self.options.get('verbose'):
             print(f"Geometry electronic evaluation {record['evaluation']} started ({role})", flush=True)
+        return options, record, start
+
+    def _finish(self, x, record, start, receive, *, parallel=False):
         try:
-            result = self.calculator(
-                list(zip(self.symbols, x.reshape(-1, 3).tolist())),
-                initial_json=seed, **self.options)
+            result = receive()
+            if parallel:
+                result, elapsed, pid, gpu, *hosts = result
+                record.update(seconds=elapsed, worker_pid=pid)
+                if gpu is not None:
+                    record['worker_gpu'] = gpu
+                if hosts:
+                    record['worker_host'] = hosts[0]
             self.validate_result(result)
             energy = float(result['total_energy_hartree'])
             electronic_gradient = float(result['physical_gradient_max_abs'])
@@ -194,25 +257,140 @@ class GeometryEvaluator:
             record.update(message=str(exc), seconds=time.monotonic() - start)
             if getattr(exc, 'second_order_fallback_info', None) is not None:
                 record['second_order_fallback'] = exc.second_order_fallback_info
+            retry = 'initialization_retry' not in record and getattr(exc, 'retry_with_target_core', False)
+            if retry:
+                record['retry_with_target_core'] = True
             self.history.append(record)
-            self.pending = None
+            self._clear_pending(record, parallel)
+            if retry:
+                self.save('running', 'Projected-core solve failed; retrying from the target core')
+                if self.options.get('verbose'):
+                    print('Retrying electronic evaluation with the target geometry\'s initial core', flush=True)
+                return None
             self.save('failed', str(exc))
             raise
-        record.update(success=True, energy_hartree=energy, seconds=time.monotonic() - start,
+        record.setdefault('seconds', time.monotonic() - start)
+        record.update(success=True, energy_hartree=energy,
                       electronic_gradient_max_abs=electronic_gradient)
         if result.get('second_order_fallback', {}).get('enabled'):
             record['second_order_fallback'] = result['second_order_fallback']
         self.history.append(record)
-        self.pending = None
+        self._clear_pending(record, parallel)
         self.disk_cache.store(x, result)
+        key = x.tobytes()
         self.cache[key] = result
         while len(self.cache) > 16:
             self.cache.popitem(last=False)
-        if feasible and (self.best is None or energy < self.best['total_energy_hartree']):
+        if record['feasible'] and (self.best is None or (self.retain_trials and energy < self.best['total_energy_hartree'])):
             self.best, self.best_coords = result, x.copy()
             self.structures.append(dict(atoms=result['molecule']['atoms'], energy_hartree=energy))
         self.save('running', 'Optimization in progress')
         return result
+
+    def _clear_pending(self, record, parallel):
+        if parallel:
+            self.parallel_pending.pop(record['evaluation'], None)
+        else:
+            self.pending = None
+
+    def evaluate(self, coords, *, reference=None, role='trial'):
+        x, feasible, cached = self._lookup(coords, role)
+        if cached is not None:
+            return cached
+        seed = reference if reference is not None else self.best
+        if seed is None:
+            seed = self.initial_state
+        parallel = bool(self.worker_gpus) or self.worker_backend == 'slurm'
+        options, record, start = self._begin(x, feasible, role, parallel=parallel)
+        atoms = x.reshape(-1, 3).tolist()
+        if parallel:
+            # The coordinator never initializes a competing CUDA allocator.
+            receive = self._submit(atoms, seed, options).result
+        else:
+            receive = lambda: self.calculator(list(zip(self.symbols, atoms)), initial_json=seed, **options)
+        result = self._finish(x, record, start, receive, parallel=parallel)
+        return self.evaluate(x, reference=seed, role=role) if result is None else result
+
+    def _submit(self, atoms, reference, options):
+        if self.pool is None:
+            if self.worker_backend == 'slurm':
+                from .slurm_geometry_workers import SlurmGPUWorkers
+                self.pool = SlurmGPUWorkers(self.workers, self.symbols, self.output.resolve().parent)
+                self.info['worker_devices'] = self.pool.devices
+            else:
+                from .geometry_workers import CPUWorkers, GPUWorkers
+                if self.worker_gpus:
+                    self.pool = GPUWorkers(self.worker_gpus, self.calculator, self.symbols)
+                else:
+                    self.pool = CPUWorkers(self.workers, self.calculator, self.symbols)
+        return self.pool.submit(atoms, reference, options)
+
+    def displacement_energies(self, points, *, reference):
+        """Yield ordered stencil energies; every point starts from the same center."""
+        if self.workers == 1:
+            for coords, role in points:
+                yield self.evaluate(coords, reference=reference, role=role)['total_energy_hartree']
+            return
+        points = iter(points)
+        while batch := list(islice(points, self.workers)):
+            yield from self._displacement_batch(batch, reference)
+
+    def _displacement_batch(self, batch, reference):
+        energies = [None] * len(batch)
+        jobs, scheduled, aliases = [], {}, {}
+        failure = None
+        for i, (coords, role) in enumerate(batch):
+            try:
+                x, feasible, cached = self._lookup(coords, role)
+                if cached is not None:
+                    energies[i] = cached['total_energy_hartree']
+                    continue
+                key = x.tobytes()
+                if key in scheduled:
+                    aliases[i] = scheduled[key]
+                    continue
+                options, record, start = self._begin(x, feasible, role, parallel=True)
+                future = self._submit(x.reshape(-1, 3).tolist(), reference, options)
+                jobs.append((i, x, record, start, future))
+                scheduled[key] = i
+            except Exception as exc:
+                failure = exc
+                break
+        # Keep submission order for history and best-state selection. Even if
+        # one point fails or no more budget remains, checkpoint successful peers.
+        retries = []
+        for i, x, record, start, future in jobs:
+            try:
+                result = self._finish(x, record, start, future.result, parallel=True)
+                if result is None:
+                    retries.append((i, x, record['role']))
+                else:
+                    energies[i] = result['total_energy_hartree']
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
+        for i, x, role in retries:
+            energies[i] = self.evaluate(x, reference=reference, role=role)['total_energy_hartree']
+        for i, original in aliases.items():
+            energies[i] = energies[original]
+        return energies
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.close()
+            self.pool = None
+
+    def accept(self, coords, result):
+        """Retain a saddle-search iterate, including an uphill accepted step."""
+        x = np.asarray(coords, dtype=float).ravel()
+        if not self.feasible(x):
+            raise CoordinateError('Accepted geometry violates constraints')
+        self.validate_result(result)
+        if self.best_coords is None or not np.array_equal(x, self.best_coords):
+            self.structures.append(dict(atoms=result['molecule']['atoms'], energy_hartree=result['total_energy_hartree']))
+        self.best, self.best_coords = result, x.copy()
 
     def snapshot(self, status, message, *, result=None):
         if result is None:
@@ -233,7 +411,11 @@ class GeometryEvaluator:
                 best_state=self.best,
                 cache_directories=[str(p) for p in self.disk_cache.directories],
                 pending_evaluation=self.pending,
-                bobyqa_state=self.bobyqa_state))
+                pending_parallel_evaluations=list(self.parallel_pending.values()),
+                bobyqa_state=self.bobyqa_state,
+                transition_state=self.transition_state))
+        if self.irc_state is not None:
+            result['geometry_optimization']['checkpoint']['irc_state'] = self.irc_state
         if self.provenance is not None:
             result['input_file'] = self.provenance
         if self.constraints is not None:
@@ -251,7 +433,9 @@ class GeometryEvaluator:
             frames = []
             for structure in self.structures:
                 atoms = structure['atoms']
-                frames.extend([str(len(atoms)), f"Best energy {structure['energy_hartree']:.12f} Eh"])
+                label = ('IRC energy' if self.info.get('method') == 'irc' else
+                         'Best energy' if self.retain_trials else 'Accepted saddle energy')
+                frames.extend([str(len(atoms)), f"{label} {structure['energy_hartree']:.12f} Eh"])
                 frames.extend(f'{symbol} {x:.12f} {y:.12f} {z:.12f}' for symbol, (x, y, z) in atoms)
             xyz.write_text('\n'.join(frames) + '\n')
         return snapshot
@@ -268,14 +452,17 @@ def central_gradient(evaluator, coords, step, *, reference=None):
         raise ValueError('difference step must be finite and positive')
     center = evaluator.evaluate(x, reference=reference, role='gradient_center')
     evaluator.ensure_budget(2 * x.size)
-    gradient = np.empty_like(x)
-    for i in range(x.size):
-        plus, minus = x.copy(), x.copy()
-        plus[i] += step
-        minus[i] -= step
-        ep = evaluator.evaluate(plus, reference=center, role='difference_plus')['total_energy_hartree']
-        em = evaluator.evaluate(minus, reference=center, role='difference_minus')['total_energy_hartree']
-        gradient[i] = (ep - em) / (2 * step)
+    def points():
+        for i in range(x.size):
+            plus, minus = x.copy(), x.copy()
+            plus[i] += step
+            minus[i] -= step
+            yield plus, 'difference_plus'
+            yield minus, 'difference_minus'
+
+    energies = np.fromiter(evaluator.displacement_energies(points(), reference=center),
+                           dtype=float, count=2 * x.size)
+    gradient = (energies[::2] - energies[1::2]) / (2 * step)
     return center, gradient
 
 
@@ -423,15 +610,21 @@ def optimize_geometry(atom, *, calculation_options=None, method='quasi-newton', 
                       trust_radius=.1, max_radius=.3, final_radius=1e-4,
                       output=None, provenance=None, calculator=None,
                       symmetry_operations=None, restart_json=None, max_seconds=None,
-                      freeze=None, set_values=None, constraint_tolerance=1e-7):
+                      freeze=None, set_values=None, constraint_tolerance=1e-7,
+                      curvature_tolerance=1e-5, workers=1, irc_direction='forward', irc_step=.1,
+                      worker_backend='local', calculator_id=None):
     """Return a calculation result plus ``geometry_optimization`` status/history.
 
     ``output`` is checkpointed after each successful electronic solve. Budget,
-    convergence or electronic failures return the best valid state marked as
-    nonconverged; if no valid state exists, the exception is propagated.
+    convergence or electronic failures return the best valid state (the last
+    accepted iterate for saddle searches) marked as nonconverged; if no valid
+    state exists, the exception is propagated.
     BOBYQA convergence is a trust-radius criterion, not a force certification.
-    ``max_iterations`` limits quasi-Newton steps or BOBYQA chart stages.
+    ``max_iterations`` limits gradient-based steps or BOBYQA chart stages.
+    ``workers`` sets the number of independent displacement processes.
+    ``calculator_id`` can distinguish a custom calculator in restart/cache signatures.
     """
+    options = {} if calculation_options is None else dict(calculation_options)
     validate_geometry_options(
         method=method, coordinates=coordinates, max_iterations=max_iterations,
         max_evaluations=max_evaluations, difference_step=difference_step,
@@ -439,7 +632,10 @@ def optimize_geometry(atom, *, calculation_options=None, method='quasi-newton', 
         step_tolerance=step_tolerance, trust_radius=trust_radius,
         max_radius=max_radius, final_radius=final_radius,
         symmetry_operations=symmetry_operations, max_seconds=max_seconds,
-        freeze=freeze, set_values=set_values, constraint_tolerance=constraint_tolerance)
+        freeze=freeze, set_values=set_values, constraint_tolerance=constraint_tolerance,
+        curvature_tolerance=curvature_tolerance, workers=workers,
+        backend=options.get('backend', 'numpy'), device=options.get('device'),
+        irc_direction=irc_direction, irc_step=irc_step, worker_backend=worker_backend)
     if method == 'bobyqa':
         try:
             import pybobyqa  # noqa: F401; fail before expensive electronic solves
@@ -450,13 +646,13 @@ def optimize_geometry(atom, *, calculation_options=None, method='quasi-newton', 
     except ImportError as exc:
         raise ImportError('Geometry optimization requires geometric; install scgvb[geometry]') from exc
     from scgvb.cli.molecule import build_molecule
-    options = {} if calculation_options is None else dict(calculation_options)
     if output is not None and isinstance(options.get('initial_json'), (str, Path)):
         if Path(output).resolve() == Path(options['initial_json']).resolve():
             raise ValueError('Restart source and geometry output must be different files')
     mol = build_molecule(atom, basis=options.get('basis', 'sto-3g'), charge=options.get('charge', 0),
                          multiplicity=options.get('multiplicity', 1), unit=options.get('unit', 'Angstrom'))
-    signature = model_signature(mol, options)
+    signature_options = options if calculator_id is None else dict(options, calculator_id=calculator_id)
+    signature = model_signature(mol, signature_options)
     restart = None
     if restart_json is not None:
         restart = json.loads(Path(restart_json).read_text())
@@ -473,22 +669,37 @@ def optimize_geometry(atom, *, calculation_options=None, method='quasi-newton', 
                 or saved['trust_radius_angstrom'] != trust_radius
                 or saved['max_radius_angstrom'] != max_radius):
             raise ValueError('Geometry restart has incompatible coordinate or BOBYQA chart settings')
-        best = checkpoint['best_state']
-        mol = build_molecule(best['molecule']['atoms'], basis=options.get('basis', 'sto-3g'),
-                             charge=options.get('charge', 0), multiplicity=options.get('multiplicity', 1),
-                             unit='Angstrom')
+        if method == 'transition-state' and (
+                saved['difference_step_bohr'] != difference_step
+                or saved['curvature_tolerance_hartree_per_bohr2'] != curvature_tolerance):
+            raise ValueError('Transition-state restart has incompatible numerical derivative settings')
+        if method != 'irc':
+            best = checkpoint['best_state']
+            mol = build_molecule(best['molecule']['atoms'], basis=options.get('basis', 'sto-3g'),
+                                 charge=options.get('charge', 0), multiplicity=options.get('multiplicity', 1),
+                                 unit='Angstrom')
+        if method == 'transition-state' and checkpoint.get('transition_state'):
+            original = checkpoint['transition_state']['chart']['reference_bohr']
+            symbols = [a[0] for a in best['molecule']['atoms']]
+            mol = build_molecule(list(zip(symbols, np.asarray(original).reshape(-1, 3).tolist())),
+                                 basis=options.get('basis', 'sto-3g'), charge=options.get('charge', 0),
+                                 multiplicity=options.get('multiplicity', 1), unit='Bohr')
     from .constraints import prepare_constraints
     mol, limits = prepare_constraints(
         mol, freeze=freeze, set_values=set_values, tolerance=constraint_tolerance,
         coordinates=coordinates, symmetry_operations=symmetry_operations,
         state=None if restart is None else saved.get('constraints', []))
-    chart = GeometryCoordinates(mol, coordinates, bonds=bonds, symmetry_operations=symmetry_operations,
+    chart_coordinates = 'cartesian' if method in ('transition-state', 'irc') and coordinates == 'auto' else coordinates
+    chart = GeometryCoordinates(mol, chart_coordinates, bonds=bonds, symmetry_operations=symmetry_operations,
                                 constraints=limits)
     evaluator = GeometryEvaluator(mol, options, max_evaluations, calculator=calculator,
                                   output=output, provenance=provenance, signature=signature,
-                                  restart=restart, max_seconds=max_seconds, constraints=limits)
+                                  restart=restart, max_seconds=max_seconds, constraints=limits,
+                                  retain_trials=method not in ('transition-state', 'irc'), workers=workers,
+                                  worker_backend=worker_backend)
     evaluator.info = dict(
-        method=method, coordinate_chart=chart.metadata, max_iterations=max_iterations,
+        method=method, coordinate_chart=chart.metadata, max_iterations=max_iterations, workers=workers,
+        worker_gpus=evaluator.worker_gpus, worker_backend=worker_backend,
         coordinates_requested=coordinates, symmetry_operations=symmetry_operations, requested_bonds=bonds,
         freeze_requested=list(freeze or []), set_requested=list(set_values or []),
         constraints=limits.entries, constraint_tolerance=constraint_tolerance,
@@ -501,7 +712,24 @@ def optimize_geometry(atom, *, calculation_options=None, method='quasi-newton', 
         convergence_criterion=('internal_trust_radius' if method == 'bobyqa' else
                                'energy_projected_gradient_displacement' if limits.active else 'energy_gradient_displacement'))
     try:
-        if chart.dimension == 0:
+        if method == 'transition-state':
+            from .transition_state import optimize_saddle
+            evaluator.info.update(curvature_tolerance_hartree_per_bohr2=curvature_tolerance,
+                                  convergence_criterion='nuclear_gradient_step_energy_and_exact_index_one',
+                                  restart_strategy='restore accepted saddle iterate and reuse cached derivatives',
+                                  trajectory_selection='accepted_saddle_iterates')
+            result, converged, message = optimize_saddle(
+                evaluator, chart, max_iterations=max_iterations, difference_step=difference_step,
+                gradient_tolerance=gradient_tolerance, energy_tolerance=energy_tolerance,
+                step_tolerance=step_tolerance, trust_radius=trust_radius, max_radius=max_radius,
+                final_radius=final_radius, curvature_tolerance=curvature_tolerance)
+        elif method == 'irc':
+            from .irc import follow_irc
+            result, converged, message = follow_irc(
+                evaluator, chart, mol, direction=irc_direction, step=irc_step,
+                difference_step=difference_step, gradient_tolerance=gradient_tolerance,
+                curvature_tolerance=curvature_tolerance, max_iterations=max_iterations)
+        elif chart.dimension == 0:
             result = evaluator.evaluate(chart.reference, role='all_fixed')
             converged, message = True, 'All independent geometry degrees of freedom are fixed'
             evaluator.info['iterations'] = 0
@@ -530,4 +758,6 @@ def optimize_geometry(atom, *, calculation_options=None, method='quasi-newton', 
     except KeyboardInterrupt:
         evaluator.save('interrupted', 'Interrupted; best converged electronic state retained')
         raise
+    finally:
+        evaluator.close()
     return evaluator.save(status, message, result=result)

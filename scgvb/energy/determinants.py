@@ -77,8 +77,15 @@ def make_ci_builder(system):
         result = np.empty((len(cols), len(r)), dtype=D.dtype)
         for start in range(0, len(r), 32):
             rows_block = r[start:start+32]
-            result[:, start:start+32] = np.linalg.det(
-                D[rows_block[None, :, :, None], cols[:, None, None, :]])
+            # NumPy's complex LU determinant may report divide/invalid for an
+            # exactly singular minor while correctly returning zero. Such
+            # minors are normal for repeated HF orbitals and complex steps.
+            with np.errstate(divide='ignore', invalid='ignore'):
+                block = np.linalg.det(
+                    D[rows_block[None, :, :, None], cols[:, None, None, :]])
+            if not np.isfinite(block).all():
+                raise FloatingPointError('Nonfinite orbital determinant minor')
+            result[:, start:start+32] = block
         return result
 
     def fixed_orbitals(C):

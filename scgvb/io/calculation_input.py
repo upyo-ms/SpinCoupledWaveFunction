@@ -24,8 +24,10 @@ SECTIONS = {
     'geometry': {k: ('geometry_' + k, t) for k, t in dict(
                   method=str, coordinates=str, bonds=list, symmetry_operations=list,
                   freeze=list, set=list, constraint_tolerance=float,
-                  restart_json=str, max_seconds=float, max_iterations=int, max_evaluations=int,
-                  difference_step=float, gradient_tolerance=float, energy_tolerance=float,
+                  restart_json=str, max_seconds=float, max_iterations=int, max_evaluations=int, workers=int,
+                  worker_backend=str,
+                  irc_direction=str, irc_step=float,
+                  difference_step=float, curvature_tolerance=float, gradient_tolerance=float, energy_tolerance=float,
                   step_tolerance=float, trust_radius=float, max_radius=float, final_radius=float).items()},
 }
 

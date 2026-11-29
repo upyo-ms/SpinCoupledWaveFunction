@@ -4,6 +4,130 @@ Energy-only BOBYQA and an internal-coordinate quasi-Newton method with central-d
 Both are local optimizers that run the existing SCGVB wavefunction optimization at each trial geometry.
 They minimize `total_energy_hartree`, including nuclear repulsion and inactive-space energy.
 Electronic optimization methods, backends, and core-relaxation settings are shared with single-point calculations.
+First-order saddle searches are available separately with `method = "transition-state"`;
+see [transition-state searches](#transition-state-searches).
+
+## Transition-state searches
+
+Run the small H + H2 exchange example locally with:
+
+```bash
+OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 python calc_molecule.py examples/inputs/h3_exchange_transition_state.toml
+```
+
+This example uses three active electrons, a doublet, and STO-3G. Two mirror
+planes keep the atoms on the x axis while leaving both H–H distances independent.
+Do not impose equal bond lengths or inversion symmetry during the exchange
+search: doing so would remove its unstable stretching mode.
+
+```toml
+[geometry]
+method = "transition-state"
+coordinates = "symmetry" # or "cartesian"; "auto" selects Cartesian for this method
+symmetry_operations = ["x,-y,z", "x,y,-z"] # omit for Cartesian
+difference_step = 0.005        # Bohr in the orthonormal displacement chart
+gradient_tolerance = 0.00001   # Eh/Bohr; RMS and max <= 1.5 times this value
+curvature_tolerance = 0.00001  # Eh/Bohr^2; unresolved curvatures prevent convergence
+energy_tolerance = 0.00000001  # Eh; absolute last accepted energy change
+step_tolerance = 0.0001       # Angstrom; last accepted atom-RMS displacement
+trust_radius = 0.03           # Angstrom; atom-RMS displacement
+max_radius = 0.1
+final_radius = 0.00001        # exhaustion is failure, not convergence
+max_iterations = 50
+max_evaluations = 500
+```
+
+The initial nuclear gradient and Hessian are computed by central differences of
+converged total energies. A d-dimensional Hessian requires `1 + 2*d*d` energy
+evaluations (nine for this two-dimensional example). All displaced calculations
+use the same central electronic state as their initial state. Subsequent
+gradients require `2*d + 1` energies before cache reuse. The method uses
+restricted-step partitioned rational-function optimization (RS-P-RFO), follows
+the lowest initial curvature by mode overlap, and updates the Hessian with the
+indefinite Bofill formula. An inaccurate local model triggers a radius reduction
+and, for an updated Hessian, a fresh numerical Hessian.
+
+Convergence requires small nuclear gradient, displacement, and energy change,
+plus a **fresh numerical Hessian with exactly one negative eigenvalue** and all
+remaining eigenvalues positive beyond `curvature_tolerance`. A minimum, a flat
+mode, a small trust radius, or an electronic convergence failure does not pass
+this test. The derivatives are nuclear derivatives with electronic optimization
+at each geometry, distinct from the electronic orbital/spin Hessian.
+
+The fixed affine chart removes overall translations and rotations. This first
+implementation supports Cartesian and point-symmetry coordinates, but not
+DLC/TRIC or additional `freeze`/`set` constraints. A symmetry search certifies
+curvature **only within that symmetry subspace**. Check the unrestricted
+Cartesian Hessian separately before treating the result as a full molecular
+transition state; symmetry-breaking instabilities may otherwise be missed.
+The saved curvature matrix is in the unweighted Cartesian chart. An IRC can
+reuse it to initialize a mass-weighted path in the same coordinate subspace.
+
+JSON `geometry_optimization` contains `chart_gradient_hartree_per_bohr`,
+`allowed_cartesian_gradient_hartree_per_bohr`,
+`chart_hessian_hartree_per_bohr2`, `hessian_eigenvalues_hartree_per_bohr2`,
+`hessian_exact`, curvature counts and scope, and `saddle_step_history`.
+The checkpoint stores the chart basis, accepted position, followed mode,
+derivatives and radius. The JSON result and `_geometry.xyz` trajectory retain
+accepted saddle iterates, including uphill steps; finite-difference probes
+cannot replace them with lower-energy structures.
+
+Resume with the same input and `--geometry-restart-json result.json`. Keep the
+cache directory referenced by the checkpoint to reuse completed energies even
+when interrupted partway through a Hessian. Electronic settings, source-code
+signature, coordinates, difference step and curvature threshold must match;
+evaluation/time budgets can be increased. `max_iterations`, `max_evaluations`
+and `max_seconds` apply to each invocation; reported histories include previous
+runs. Tight electronic convergence and a check with a second difference step
+are advisable because numerical curvature amplifies energy noise.
+
+## Intrinsic reaction coordinate
+
+Use `method = "irc"` to follow one downhill branch from a converged TS result.
+Use that JSON for both `molecule.xyz` and `calculation.initial_json`, and keep
+the TS electronic model and coordinate subspace. The saved numerical Hessian
+supplies the unique unstable mode after mass weighting. No new TS Hessian
+is needed.
+
+For the H + H₂ exchange example, first obtain the TS and then follow either sign
+of its unstable mode:
+
+```bash
+python calc_molecule.py examples/inputs/h3_exchange_transition_state.toml --output h3-ts.json
+python calc_molecule.py examples/inputs/h3_exchange_transition_state.toml \
+  --xyz h3-ts.json --initial-json h3-ts.json --geometry-method irc \
+  --geometry-irc-direction forward --geometry-irc-step 0.18 \
+  --geometry-max-iterations 20 --geometry-workers 2 --output h3-forward.json
+python calc_molecule.py examples/inputs/h3_exchange_transition_state.toml \
+  --xyz h3-ts.json --initial-json h3-ts.json --geometry-method irc \
+  --geometry-irc-direction reverse --geometry-irc-step 0.18 \
+  --geometry-max-iterations 20 --geometry-workers 2 --output h3-reverse.json
+```
+
+`irc_step` sets the maximum step length in Bohr sqrt(amu). The two
+`irc_direction` values select opposite signs of the mode. Their physical
+meaning depends on the geometry and atom order. In the example, a finite
+path approaches separated H and H₂, so the path may reach its step budget
+before the fragment separation has a small gradient.
+
+The integrator places a González–Schlegel pivot half a step along the
+mass-weighted downhill direction. It uses the TS Hessian and subsequent Bofill
+updates to predict a point whose gradient is radial to the pivot. Central
+energy differences verify the gradient and guide further corrections. The
+mass metric excludes rigid motion at the current geometry. The calculation
+uses the configured CPU or GPU workers for the difference points.
+A step is shortened if the corrector fails to find a downhill point with a
+radial gradient. If electronic optimization fails while evaluating a trial,
+the integrator halves the step and retries from the last accepted point.
+`max_iterations` limits the number of additional accepted
+points per invocation. A stationary endpoint satisfies the projected gradient
+threshold after leaving the TS.
+
+The result's `geometry_optimization.irc_path` stores path lengths, energies,
+coordinates and nuclear gradients. The `_geometry.xyz` file contains the TS
+and the accepted path points. Resume with the original TS input, the same
+direction and `--geometry-restart-json h3-forward.json`. Keep the reported
+cache directories to reuse completed finite-difference calculations.
 
 ## Installation and execution
 
@@ -63,7 +187,114 @@ An error is raised if internal coordinates do not span the required degrees of f
 The quasi-Newton method uses geomeTRIC DLC/TRIC coordinates, a trust region, and BFGS Hessian updates.
 Gradients use central differences of every Cartesian component, so each gradient normally requires 6N electronic optimizations.
 Positive and negative displacements start from the same central-geometry solution.
-Finite-difference evaluations currently run sequentially; parallel evaluation of independent displacements is not implemented.
+## Parallel CPU evaluations
+
+`geometry.workers` controls how many independent displacement structures are
+evaluated at once. The default is `1` (serial). Set a larger value for the
+quasi-Newton gradient (including TRIC) or for the gradient and Hessian stencils
+of a transition-state search. BOBYQA still evaluates trial structures serially.
+
+```toml
+[calculation]
+backend = "numpy" # or backend = "jax" together with device = "cpu"
+
+[geometry]
+method = "quasi-newton"
+coordinates = "tric"
+workers = 4
+```
+
+To compare one and four workers on the same local TS input, use separate outputs:
+
+```bash
+python calc_molecule.py examples/inputs/h3_exchange_transition_state.toml --geometry-workers 1 --output runs/h3-ts-cpu1.json
+python calc_molecule.py examples/inputs/h3_exchange_transition_state.toml --geometry-workers 4 --output runs/h3-ts-cpu4.json
+```
+
+Use `optimize_geometry(..., workers=4)` from a Python script guarded by
+`if __name__ == "__main__":`. With multiple workers, custom calculators must be
+usable by Python's spawn multiprocessing context (for example, a function
+defined in an importable module).
+
+The parent process calculates the center state and shares it with the CPU
+workers. Workers perform electronic solves; the parent assembles derivatives
+in the original stencil order and updates the cache and checkpoint. The
+optimizer and coordinate system are unchanged. Evaluation and time limits
+still apply, and submitted points may finish after the time limit. A
+checkpoint made with this implementation can be resumed with a different
+worker count.
+
+Start with two to four workers. Each worker holds its own electronic arrays,
+so memory use grows with the worker count. Workers request one thread from
+OpenMP and BLAS; JAX may also use its own CPU threads. The worker count does
+not pin processes to CPU cores. Small systems may be slower with multiple
+workers because of process startup and communication. Compare convergence,
+`energy_evaluations` and `elapsed_seconds` in the result JSON. Parallelism
+reduces elapsed time when individual solves are expensive enough; it does not
+reduce the number of stencil points.
+
+## Parallel GPU evaluations
+
+For quasi-Newton or transition-state numerical derivatives, select
+`backend = "jax"`, `device = "gpu"`, and `workers = 2` (or more).
+Each worker is a separate process with one GPU. The parent assembles
+derivatives and writes the checkpoint; center evaluations and electronic
+retries also use the GPU workers.
+
+For the default `worker_backend = "local"`, allocate the GPUs on **one node**
+and expose them to one Slurm task.
+The program takes the first `workers` entries from that task's
+`CUDA_VISIBLE_DEVICES` (integer indices or full GPU UUIDs). It rejects an
+undersized or duplicate allocation. Leave `JAX_CUDA_VISIBLE_DEVICES` unset
+or `all`. With one worker the usual serial JAX GPU path still applies.
+Each GPU worker requests one CPU thread by default. To match a serial run
+that uses more CPU threads per electronic calculation, set
+`AYATORI_GPU_WORKER_THREADS` to that count and allocate at least
+`workers × AYATORI_GPU_WORKER_THREADS` CPUs to the task.
+
+```bash
+# Run inside an allocation whose task can see at least two GPUs.
+python calc_molecule.py examples/inputs/h3_exchange_transition_state.toml \
+  --backend jax --device gpu --geometry-workers 2 --output runs/h3-ts-gpu2.json
+```
+
+The [dedicated Slurm validation script](hpc/slurm_geometry_gpu.example.sh)
+compares a serial and two-GPU TS search and checks a two-GPU TRIC
+optimization. Submit it from an isolated copy of the source and point
+`AYATORI_PYTHON` at an existing CUDA-enabled environment. In the JSON,
+`worker_gpus` gives the assigned mask entries, and completed electronic
+evaluations record `worker_gpu` and `worker_pid`. Small molecules are
+correctness checks rather than representative speed benchmarks.
+
+## Slurm workers across nodes
+
+Use `worker_backend = "slurm"` for quasi-Newton, TS, or IRC numerical
+derivatives. Request **one Slurm task per GPU** and set `workers` to
+`SLURM_NTASKS`. Run exactly one coordinator in the batch shell, outside
+an `srun` task; it starts its own worker step. The input, source release,
+and output directory must be on a filesystem shared by all allocated nodes.
+No MPI Python package or NCCL setup is required for independent evaluations.
+
+```bash
+# Inside the batch script after requesting one GPU per task:
+python hpc/run_geometry.py input.toml --backend jax --device gpu \
+  --geometry-workers "$SLURM_NTASKS" --geometry-worker-backend slurm \
+  --output runs/ts-multinode.json
+```
+
+Workers read one request at a time from a private temporary directory next
+to the output and return the electronic result there. Only the coordinator
+updates the persistent cache and checkpoint. `worker_devices` lists the
+assigned hosts, local GPU identifiers and PIDs; successful evaluations record
+`worker_host`, `worker_gpu`, and `worker_pid`. GPU identifiers may repeat on
+different nodes. The method distributes structures, without splitting an
+individual electronic solve. The same source release and input are required
+when resuming; the worker count and worker backend may change on restart.
+
+The [multi-node validation script](hpc/slurm_geometry_multinode.example.sh)
+requests 8 GPUs across 2 nodes, the minimum multi-node allocation under
+a whole-node GPU allocation policy. It compares a serial TS result against the
+distributed calculation. Use a separate output directory for production runs.
 
 ## Wavefunction transfer
 
@@ -72,9 +303,11 @@ Atom types and order, charge, multiplicity, active-electron count, and spin basi
 Nonorthogonal orbitals are not orthogonalized against one another; repeated use of the same spatial orbital is allowed.
 The actual many-electron wavefunction norm is checked and SCGVB is reoptimized.
 
-At a changed geometry, the selected active space and frozen core are redefined for that geometry; only the initial orbitals are projected into the new space.
-This avoids transporting the old active subspace along the trajectory and thereby changing the energy surface.
-When core relaxation is enabled, the existing core optimizer starts from the new geometry's initial core.
+With core relaxation disabled, each changed geometry defines its own selected active space and frozen core, and the saved SCGVB orbitals are projected into that active space.
+With `optimize_core = true`, geometry optimization, including transition-state searches, also projects the relaxable inactive orbitals and the saved active basis to initialize the electronic solve.
+The fixed `F` orbitals still come from the target geometry. The projected inactive orbitals are made orthonormal against them, and the active basis is made orthonormal against the entire inactive space in the new AO overlap metric.
+If projection loses rank, the electronic solve uses the target geometry's initial spaces. If optimization from a projected core fails to converge, geometry optimization retries that point once using the target geometry's initial spaces. Each attempt counts against the electronic evaluation budget.
+The result records whether the relaxable core was projected in `calculation.initialization.relaxable_core_projected`.
 Numerical differences fully recompute the calculation, including the coordinate dependence of frozen cores and HF-based selection.
 Discontinuous active-space selection does not guarantee a smooth energy surface.
 `benzene-pi` is restricted to the xy plane. For general geometry optimization including out-of-plane displacements, use a selection suitable for the geometry, such as local `pi` selection.

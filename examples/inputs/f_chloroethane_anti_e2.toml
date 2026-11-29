@@ -1,0 +1,42 @@
+# Anti elimination of F- + CH3CH2Cl on the singlet surface.
+[molecule]
+xyz = "../f_chloroethane_anti_e2.xyz"
+basis = "aug-cc-pvdz"
+charge = -1
+multiplicity = 1
+
+[calculation]
+backend = "jax"
+device = "cpu"
+energy_evaluation = "determinant"
+initial_guess = "hf"
+initial_spin_guess = "eigen"
+
+[active_space]
+# C-alpha--C-beta lies along x. The reaction plane is xy, with H7 abstracted.
+mode = "ao"
+orbitals = ["1 2py A", "2 2py A", "3 2py A", "4 3py A", "7 1s A"]
+ao_electrons = 6
+ao_threshold = 0.50
+optimize_core = false
+
+[optimizer]
+epsilon = 1e-8
+# Use the saved electronic seed for the TS search. See F_CHLOROETHANE.md.
+second_order = true
+second_order_backend = "jax"
+second_order_fallback = true
+
+[geometry]
+method = "transition-state"
+coordinates = "cartesian"
+difference_step = 0.005
+gradient_tolerance = 0.0001
+curvature_tolerance = 0.00001
+trust_radius = 0.03
+max_radius = 0.08
+max_iterations = 50
+max_evaluations = 5000
+
+[output]
+path = "../../runs/f_chloroethane/anti_e2_ts.json"

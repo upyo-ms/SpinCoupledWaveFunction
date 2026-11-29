@@ -1,0 +1,38 @@
+# Backside substitution of F- + CH3CH2Cl on the singlet surface.
+[molecule]
+xyz = "../f_chloroethane_sn2.xyz"
+basis = "aug-cc-pvdz"
+charge = -1
+multiplicity = 1
+
+[calculation]
+backend = "numpy"
+energy_evaluation = "determinant"
+initial_guess = "hf"
+initial_spin_guess = "eigen"
+
+[active_space]
+# F, C-alpha and Cl along the substitution axis.
+mode = "ao"
+orbitals = ["1 2pz A", "2 2pz A", "4 3pz A"]
+ao_electrons = 4
+ao_threshold = 0.40
+optimize_core = false
+
+[optimizer]
+epsilon = 1e-8
+second_order_fallback = true
+
+[geometry]
+method = "transition-state"
+coordinates = "cartesian"
+difference_step = 0.005
+gradient_tolerance = 0.0001
+curvature_tolerance = 0.00001
+trust_radius = 0.03
+max_radius = 0.08
+max_iterations = 50
+max_evaluations = 5000
+
+[output]
+path = "../../runs/f_chloroethane/sn2_ts.json"

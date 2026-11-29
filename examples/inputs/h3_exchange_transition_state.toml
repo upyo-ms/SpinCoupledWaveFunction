@@ -1,0 +1,40 @@
+# H + H2 exchange on the doublet surface. Both H-H distances remain free.
+[molecule]
+atom = "H -1.02 0 0; H 0 0 0; H 0.85 0 0"
+basis = "sto-3g"
+charge = 0
+multiplicity = 2
+unit = "Angstrom"
+
+[calculation]
+backend = "numpy"
+energy_evaluation = "determinant"
+initial_guess = "hf"
+initial_perturbation = 0.0
+initial_spin_guess = "eigen"
+
+[optimizer]
+method = "simultaneous"
+epsilon = 1e-9
+max_outer_iterations = 50
+max_inner_iterations = 1000
+
+[geometry]
+method = "transition-state"
+coordinates = "symmetry"
+# Reflections keep all atoms on x while allowing independent H-H distances.
+symmetry_operations = ["x,-y,z", "x,y,-z"]
+difference_step = 0.005
+gradient_tolerance = 1e-5
+curvature_tolerance = 1e-5
+energy_tolerance = 1e-8
+step_tolerance = 0.0001
+trust_radius = 0.03
+max_radius = 0.1
+final_radius = 0.00001
+max_iterations = 50
+max_evaluations = 500
+
+[output]
+path = "h3_exchange_transition_state.json"
+verbose = 1

@@ -8,7 +8,12 @@ from pyscf import gto
 from scgvb.spin.primitive import generate_branch_diagrams
 
 
-def restart_orbitals(mol, space, path, *, allow_geometry_change=True):
+class _ProjectionRankError(ValueError):
+    """The saved orbital space does not span the required target dimensions."""
+
+
+def restart_orbitals(mol, space, path, *, allow_geometry_change=True,
+                     project_relaxable_core=False):
     if isinstance(path, Mapping):
         data, source = path, 'in_memory'
     else:
@@ -39,7 +44,8 @@ def restart_orbitals(mol, space, path, *, allow_geometry_change=True):
         cs = np.asarray(data['spin_coefficients'], dtype=float)
         if cs.shape != (len(diagrams),) or not np.isfinite(cs).all() or np.linalg.norm(cs) == 0:
             raise ValueError('Invalid restart spin coefficients')
-        if data['active_space'].get('frozen_inactive_orbitals', 0) != (0 if space is None else space.metadata.get('frozen_inactive_orbitals', 0)):
+        nf = 0 if space is None else int(space.metadata.get('frozen_inactive_orbitals', 0))
+        if data['active_space'].get('frozen_inactive_orbitals', 0) != nf:
             raise ValueError('Restart frozen core partition does not match')
         s = mol.intor_symmetric('int1e_ovlp')
         cross = gto.intor_cross('int1e_ovlp', mol, old)
@@ -50,58 +56,72 @@ def restart_orbitals(mol, space, path, *, allow_geometry_change=True):
             gram = np.einsum('ia,ij,jb->ab', a, s, a)
             w, v = np.linalg.eigh(gram)
             if len(w) and w.min() < 1e-10:
-                raise ValueError('Restart projection loses orbital rank in the target basis')
+                raise _ProjectionRankError('Restart projection loses orbital rank in the target basis')
             return np.einsum('ia,ak,k,bk->ib', a, v, 1/np.sqrt(w), v)
-        if space is not None and geometry_changed:
-            # A geometry-dependent selected/frozen space defines the target
-            # energy surface. Transfer only the guess, not the old subspace.
-            space = deepcopy(space)
-            if not all(np.isfinite(a).all() for a in (space.basis, s, c)):
-                raise FloatingPointError('Non-finite input to restart active-space projection')
-            # Some macOS BLAS builds set invalid/overflow flags for otherwise
-            # valid matmul results. Explicit contractions avoid that path without
-            # suppressing warnings or changing the AO-metric projection.
-            projector = np.einsum('ia,ij->aj', space.basis, s)
-            c = np.einsum('ai,ij->aj', projector, c)
-            if not np.isfinite(c).all():
-                raise FloatingPointError('Non-finite result from restart active-space projection')
-            space.metadata.update(restart_source=source, initial_space_from_restart=False)
-        elif space is not None:
-            space = deepcopy(space)
+
+        def complement(orbitals, occupied):
+            return orbitals - np.einsum('ia,ja,jk,kb->ib', occupied, occupied, s, orbitals)
+
+        def project_space():
             core = np.einsum('ij,ja->ia', transform, core_old)
-            # Preserve the F subspace independently of the relaxable I subspace.
-            nf = int(space.metadata.get('frozen_inactive_orbitals', 0))
-            frozen = orthonormalize(core[:, :nf])
-            rest = core[:, nf:]
-            rest -= np.einsum('ia,ja,jk,kb->ib', frozen, frozen, s, rest)
-            core = np.column_stack((frozen, orthonormalize(rest)))
+            # At a displaced geometry the target F orbitals define the fixed
+            # subspace. Only the I orbitals may follow the relaxed old state.
+            frozen = space.inactive[:, :nf] if geometry_changed else orthonormalize(core[:, :nf])
+            core = np.column_stack((frozen, orthonormalize(complement(core[:, nf:], frozen))))
+            if geometry_changed and 'optimization_basis_coefficients' not in data:
+                return core, orthonormalize(complement(space.basis, core))
             source_dimension = np.asarray(data['optimization_basis_coefficients']).shape[1]
             if source_dimension > space.basis.shape[1]:
-                raise ValueError('Restart active orbital dimension exceeds the target dimension')
+                raise _ProjectionRankError('Restart active orbital dimension exceeds the target dimension')
             basis_old = array('optimization_basis_coefficients', source_dimension)
-            basis = np.einsum('ij,ja->ia', transform, basis_old)
-            basis -= np.einsum('ia,ja,jk,kb->ib', core, core, s, basis)
-            basis = orthonormalize(basis)
+            basis = orthonormalize(complement(np.einsum('ij,ja->ia', transform, basis_old), core))
             missing = space.basis.shape[1] - basis.shape[1]
             if missing:
                 occupied = np.column_stack((core, basis))
                 # Fill added dimensions with the new selection's complement.
-                extra = space.basis - np.einsum('ia,ja,jk,kb->ib', occupied, occupied, s, space.basis)
+                extra = complement(space.basis, occupied)
                 gram = np.einsum('ia,ij,jb->ab', extra, s, extra)
                 w, v = np.linalg.eigh(gram)
                 if w[-missing] < 1e-10:
-                    raise ValueError('Cannot extend the projected restart active space')
+                    raise _ProjectionRankError('Cannot extend the projected restart active space')
                 extra = np.einsum('ia,ab,b->ib', extra, v[:, -missing:], 1/np.sqrt(w[-missing:]))
                 basis = np.column_stack((basis, extra))
-            c = np.einsum('ia,ij,jb->ab', basis, s, c)
-            space.inactive, space.basis = core, basis
-            space.metadata.update(restart_source=source, initial_space_from_restart=True)
+            return core, basis
+
+        core_projected = False
+        projection_fallback = None
+        target_space_retained = False
+        if space is not None:
+            space = deepcopy(space)
+            target_space_retained = geometry_changed
+            if geometry_changed and not all(np.isfinite(a).all() for a in (space.basis, s, c)):
+                raise FloatingPointError('Non-finite input to restart active-space projection')
+            if not geometry_changed or (project_relaxable_core and ncore > nf):
+                try:
+                    space.inactive, space.basis = project_space()
+                except _ProjectionRankError as exc:
+                    if not geometry_changed:
+                        raise
+                    projection_fallback = str(exc)
+                else:
+                    target_space_retained = False
+                    core_projected = geometry_changed
+            # Preserve the SCGVB orbitals' mutual nonorthogonality. Expansion
+            # in the orthonormal active basis removes only excluded components.
+            projector = np.einsum('ia,ij->aj', space.basis, s)
+            c = np.einsum('ai,ij->aj', projector, c)
+            if geometry_changed and not np.isfinite(c).all():
+                raise FloatingPointError('Non-finite result from restart active-space projection')
+            space.metadata.update(restart_source=source, initial_space_from_restart=not target_space_retained)
         info = dict(method='json', source=source, source_basis=spec['basis'],
                     projection='AO overlap least squares', perturbation=0.,
                     geometry_changed=geometry_changed,
                     target_geometry_retained=True,
                     geometry_policy='project_to_input' if allow_geometry_change else 'require_matching_geometry',
-                    target_space_retained=bool(space is not None and geometry_changed))
+                    target_space_retained=target_space_retained,
+                    relaxable_core_projected=core_projected)
+        if projection_fallback is not None:
+            info['core_projection_fallback'] = projection_fallback
         return space, c, cs, info
     except (KeyError, TypeError, IndexError) as exc:
         raise ValueError(f'Incomplete or invalid restart JSON: {exc}') from exc

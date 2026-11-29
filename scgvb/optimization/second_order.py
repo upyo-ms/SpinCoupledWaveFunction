@@ -72,13 +72,23 @@ class InternalCorrections:
             raise FloatingPointError('Invalid coefficients in second-order correction')
         return C/np.sqrt(norms), Cs/sn
 
-    def offer(self, C, Cs):
+    def offer(self, C, Cs, *, normalize=True):
         s = self.system
-        x = s.normalized_candidate(np.r_[C.ravel(), Cs])
-        numerator, norm = s.calcEnergy(*s.split_x(x))
-        gradient = s.rayleigh_gradient(x)
+        x = np.r_[C.ravel(), Cs]
+        if normalize:
+            x = s.normalized_candidate(x)
+            C, Cs = s.split_x(x)
+        numerator, norm = s.calcEnergy(C, Cs)
+        if not np.isfinite([numerator, norm]).all() or abs(norm-1) >= self.epsilon:
+            if not normalize:
+                raise ElectronicConvergenceError(
+                    f'Optimizer return failed wavefunction normalization or energy validation (norm={norm:.12g})')
+            raise FloatingPointError('Invalid normalized second-order trial')
         energy = float(numerator/norm)
-        if not np.isfinite(energy) or not np.isfinite(gradient).all() or abs(norm-1) >= self.epsilon:
+        gradient = s.rayleigh_gradient(x)
+        if not np.isfinite(energy) or not np.isfinite(gradient).all():
+            if not normalize:
+                raise ElectronicConvergenceError('Optimizer return has nonfinite energy or gradient')
             raise FloatingPointError('Invalid normalized second-order trial')
         state = dict(x=x.copy(), active_energy_hartree=energy, norm=float(norm),
                      physical_gradient_max_abs=float(np.max(np.abs(gradient))))
@@ -237,7 +247,13 @@ def _optimize_once(system, C, Cs, run, options, cutoff):
             diagnostics.snapshot(system, 'second_order_start', np.r_[C.ravel(), Cs])
         C, Cs = context.correct(C, Cs, max_steps=min(8, options.get('max_inner_iterations', 1000)), stage='initial')
         result = run(C, Cs)
-        final = context.offer(result[1], result[2])
+        # The solver already normalized these coefficients and checked their
+        # gradient. Renormalizing can alter a strongly cancelling state.
+        final = context.offer(result[1], result[2], normalize=False)
+        context.info['final_candidate_validation'] = dict(
+            coefficient_source='optimizer_return',
+            normalization_error=final['norm'] - 1.0,
+            physical_gradient_max_abs=final['physical_gradient_max_abs'])
         context.merge_retained()
         if final['active_energy_hartree'] > context.lowest['active_energy_hartree']+1e-10:
             context.info['retained_energy_gap_hartree'] = (final['active_energy_hartree']
@@ -245,7 +261,9 @@ def _optimize_once(system, C, Cs, run, options, cutoff):
             raise ElectronicConvergenceError(
                 'Second-order solve retained a lower feasible state; no converged energy is available')
         if final['physical_gradient_max_abs'] > 1e-6:
-            raise RuntimeError('Second-order solve did not satisfy physical stationarity')
+            raise ElectronicConvergenceError(
+                'Second-order solve did not satisfy physical stationarity '
+                f'(electronic gradient={final["physical_gradient_max_abs"]:.6g})')
         return result
     except Exception as exc:
         context.merge_retained()

@@ -99,9 +99,17 @@ Omitted settings use existing CLI defaults. Key names use underscores.
 | `molecule` | `atom` or `xyz` (required), `basis`, `charge`, `multiplicity`, `unit` |
 | `calculation` | `backend`, `device`, `energy_evaluation`, `initial_guess`, `initial_json`, `allow_geometry_change`, `seed`, `initial_perturbation`, `initial_spin_guess`, `initial_spin_overlap_cutoff`, `determinant_size_profile` |
 | `active_space` | `mode`, `pi_electrons`, `pi_normal_mode`, `frozen_core`, `inactive_mos`, `active_mos`, `optimize_core`, `orbitals`, `ao_electrons`, `ao_threshold` |
-| `optimizer` | `method`, `spin_overlap_cutoff`, `orbital_overlap_cutoff`, `orbital_micro_iterations`, `orbital_update`, `spin_solver`, `joint_correction`, `joint_correction_start`, `epsilon`, `max_outer_iterations`, `max_inner_iterations`, `core_max_iterations`, `core_gradient_tolerance`, `second_order`, `second_order_backend`, `second_order_fallback`, `core_response` (legacy alias), `max_permutation_pairs` |
+| `optimizer` | `method`, `spin_overlap_cutoff`, `orbital_overlap_cutoff`, `orbital_micro_iterations`, `orbital_update`, `spin_solver`, `joint_correction`, `joint_correction_start`, `epsilon`, `max_outer_iterations`, `max_inner_iterations`, `core_max_iterations`, `core_gradient_tolerance`, `second_order`, `second_order_backend`, `second_order_fallback`, `second_order_metric_retry`, `core_response` (legacy alias), `max_permutation_pairs` |
 | `output` | `path`, `verbose` |
-| `geometry` | `method`, `coordinates`, `bonds`, `symmetry_operations`, `freeze`, `set`, `constraint_tolerance`, `restart_json`, `max_seconds`, `max_iterations`, `max_evaluations`, `difference_step`, `gradient_tolerance`, `energy_tolerance`, `step_tolerance`, `trust_radius`, `max_radius`, `final_radius` |
+| `geometry` | `method`, `coordinates`, `bonds`, `symmetry_operations`, `freeze`, `set`, `constraint_tolerance`, `restart_json`, `max_seconds`, `max_iterations`, `max_evaluations`, `workers`, `worker_backend`, `difference_step`, `gradient_tolerance`, `curvature_tolerance`, `energy_tolerance`, `step_tolerance`, `trust_radius`, `max_radius`, `final_radius`, `irc_direction`, `irc_step` |
+
+`geometry.workers` (CLI `--geometry-workers`) sets the number of simultaneous
+displacement processes for quasi-Newton, transition-state or IRC numerical
+derivatives. The default is `1`. With JAX and `device = "gpu"`, each worker
+requires its own GPU. Use `worker_backend = "slurm"` (CLI
+`--geometry-worker-backend slurm`) for [multiple nodes](GEOMETRY_OPTIMIZATION.md#slurm-workers-across-nodes);
+the default `local` uses one node. See [CPU](GEOMETRY_OPTIMIZATION.md#parallel-cpu-evaluations)
+and [GPU](GEOMETRY_OPTIMIZATION.md#parallel-gpu-evaluations) settings.
 
 `calculation.allow_geometry_change` defaults to `true`: `initial_json` is projected onto the input geometry when coordinates differ. Use `false` to require a match.
 `geometry.freeze = ["xyz 1", "distance 2 3"]` holds specified quantities at their input values.
@@ -109,6 +117,15 @@ Omitted settings use existing CLI defaults. Key names use underscores.
 Both BOBYQA and quasi-Newton support these settings; see
 [fixed geometry degrees of freedom](GEOMETRY_OPTIMIZATION.md#fixed-positions-distances-angles-and-dihedrals).
 Select geometry optimization with `[geometry] method = "bobyqa"` or `"quasi-newton"`.
+Use `method = "transition-state"` for RS-P-RFO saddle searching in Cartesian or
+point-symmetry coordinates. `curvature_tolerance` (default `1e-5` Eh/Bohr²)
+sets the minimum resolved Hessian eigenvalue magnitude for the final index-one
+check; it does not apply to minimum searches. See
+[transition-state searches](GEOMETRY_OPTIMIZATION.md#transition-state-searches)
+for limitations, output and restart behavior.
+Use `method = "irc"` to follow a saved TS in the same electronic and nuclear
+coordinate model. Set `irc_direction` to `"forward"` or `"reverse"` and
+`irc_step` in Bohr sqrt(amu). See [IRC setup and restart](GEOMETRY_OPTIMIZATION.md#intrinsic-reaction-coordinate).
 BOBYQA accepts `coordinates = "symmetry"` with a string list of Cartesian
 `symmetry_operations`, for example `["-x,y,z", "x,-y,z", "x,y,-z"]` for D2h.
 `geometry.restart_json` resumes a saved geometry checkpoint, including its
@@ -180,6 +197,12 @@ true` still enables corrections from the start. Automatic retry defaults to
 the input, or `calculate(..., second_order_fallback=True)` in Python. See
 [automatic retry](SECOND_ORDER.md#automatic-retry-after-nonconvergence) for seed
 selection, size limits, and result records.
+
+For a second-order solve, `optimizer.second_order_metric_retry = true`
+enables progressively lower metric cutoffs after electronic nonconvergence.
+It applies to corrections requested directly and to those started by
+`second_order_fallback`. The default is `false`. The final energy, norm and
+physical gradient are evaluated on the coefficients returned by the optimizer.
 
 ## Simultaneous and alternating optimization
 
