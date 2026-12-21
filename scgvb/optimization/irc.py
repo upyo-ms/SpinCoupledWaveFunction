@@ -137,6 +137,93 @@ def _quadratic_ball_step(hessian, gradient, radius, forward):
     return vectors @ np.divide(-projected, values + shift, out=np.zeros_like(projected), where=projected != 0)
 
 
+def _model_agreement(hessian, gradient, displacement, gradient_change, energy_change, transform):
+    """Compare the accepted step with the model *before* any corrector updates."""
+    predicted_change = hessian @ displacement
+    predicted_energy = float(displacement @ (gradient + .5 * predicted_change))
+    residual = np.linalg.norm(transform.T @ (gradient_change - predicted_change))
+    scale = (np.linalg.norm(transform.T @ gradient) +
+             np.linalg.norm(transform.T @ (gradient + gradient_change)) +
+             np.linalg.norm(transform.T @ gradient_change))
+    error = float(residual / max(scale, 1e-15))
+    ratio = float(energy_change / predicted_energy) if predicted_energy < -1e-14 else None
+    return dict(predicted_delta_hartree=predicted_energy, energy_ratio=ratio,
+                gradient_prediction_error=error,
+                reliable=ratio is not None and .5 <= ratio <= 1.5 and error <= .25)
+
+
+def _step_limit(hessian, gradient, requested, minimum, trusted):
+    """Cap an IRC step near a minimum in the local mass-orthonormal frame."""
+    values, vectors = eigh(hessian)
+    info = dict(hessian_eigenvalues=values.tolist(),
+                newton_distance=None, newton_limited=False)
+    # A soft or negative mode makes inversion unsafe even if the preceding
+    # energy change agreed with the model. Keep the regular pivot in that case.
+    if values[0] <= max(1e-10, 1e-8 * values[-1]):
+        return requested, info
+    newton = -vectors @ ((vectors.T @ gradient) / values)
+    distance = float(np.linalg.norm(newton))
+    info['newton_distance'] = distance
+    if trusted and -gradient @ newton >= .8 * np.linalg.norm(gradient) * distance:
+        limited = min(requested, max(minimum, .8 * distance))
+        info['newton_limited'] = limited < requested
+        return limited, info
+    return requested, info
+
+
+def _stencil_change(diagonal, previous, initial_scale, energy, difference_step):
+    """Detect large changes in the paired energy differences at fixed spacing."""
+    if previous is None:
+        return None
+    # Below this scale, roundoff in the difference of absolute energies
+    # dominates a relative curvature test.
+    noise = 64 * np.finfo(float).eps * max(1., abs(energy)) / difference_step**2
+    scale = max(np.max(np.abs(previous)), initial_scale, noise)
+    return float(np.max(np.abs(diagonal - previous)) / scale)
+
+
+_RADIAL_COSINE = .995
+_MAX_TRIALS = 6
+
+
+def _continue_corrector(errors, can_shrink):
+    """Decide whether to spend another gradient at this pivot after a failed trial.
+
+    Errors are chord lengths between unit force and radius, divided by the
+    chord at the acceptance angle. An interior point has no angular test.
+    """
+    n = len(errors)
+    if n >= _MAX_TRIALS:
+        return False
+    if n < 3 or any(e is None for e in errors[-3:]):
+        return n < 4
+    a, b, c = errors[-3:]
+    if n == 3:
+        # A single poor update can recover. Require three large errors and
+        # less than 10% net improvement before dropping the fourth trial.
+        return not (can_shrink and min(a, b, c) > 3 and c >= .9 * max(a, b))
+    # Extrapolate the geometric rate over the last two corrections. With
+    # one trial left, use only the latest rate. Never extend a stalled fit.
+    if not (a > b > c and c <= 2.5):
+        return False
+    return c*c <= (a if n == 4 else b)
+
+
+def _next_irc_step(size, maximum, current, previous):
+    """Recover gradually when a reduced step repeatedly needs one correction."""
+    if current['corrections'] == 0:
+        return min(maximum, 1.5*size)
+
+    def stable(record):
+        return (record.get('accepted_step') == size == record.get('requested_step')
+                and record.get('corrections') == 1
+                and record.get('agreement', {}).get('reliable', False))
+
+    if size < maximum and stable(current) and stable(previous):
+        return min(maximum, 1.25*size)
+    return size
+
+
 def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
                gradient_tolerance, curvature_tolerance, max_iterations):
     """Follow one branch using a Gonzalez–Schlegel half-step pivot.
@@ -147,6 +234,7 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
     """
     source, hessian = read_irc_start(mol, chart, evaluator.initial_state,
                                    evaluator.options, curvature_tolerance)
+    initial_scale = float(np.max(np.abs(np.diag(hessian))))
     source_digest = hashlib.sha256(json.dumps(source, sort_keys=True, allow_nan=False).encode()).hexdigest()
     settings = dict(source_sha256=source_digest, direction=direction, max_step_bohr_sqrt_amu=step,
                     difference_step_bohr=difference_step, gradient_tolerance=gradient_tolerance,
@@ -193,10 +281,9 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
                           iterations=state['points'][-1]['iteration'])
     evaluator.save('running', 'IRC path point saved')
 
-    def derivatives(q):
-        result, gradient, _ = central_derivatives(evaluator, chart, metric_inverse_root @ q,
-                                                   difference_step, hessian=False)
-        return result, gradient
+    def derivatives(q, ceiling):
+        return central_derivatives(evaluator, chart, metric_inverse_root @ q, difference_step,
+                                   hessian=False, return_diagonal=True, energy_ceiling=ceiling)
 
     def retry_smaller_step(size, error):
         reduced = .5 * size
@@ -223,7 +310,7 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
         tangent = np.linalg.solve(metric, force)
         return tangent / np.sqrt(force @ tangent)
 
-    def accept(q, result, gradient, next_step, updated_hessian):
+    def accept(q, result, gradient, diagonal, next_step, updated_hessian, diagnostics):
         nonlocal position, path_hessian
         coords = chart.to_cartesian(metric_inverse_root @ q)
         previous = state['points'][-1]
@@ -234,12 +321,18 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
         position = q
         path_hessian = updated_hessian
         state.update(position=q.tolist(), gradient=gradient.tolist(), next_step=next_step,
+                     stencil_diagonal=diagonal.tolist(),
                      path_hessian=path_hessian.tolist())
         if not small_gradient(gradient):
             state['left_saddle'] = True
+        cartesian_gradient = chart.cartesian_basis @ gradient
         point = dict(iteration=len(state['points']), distance_bohr_sqrt_amu=length,
+                     segment_bohr_sqrt_amu=float(segment),
                      energy_hartree=result['total_energy_hartree'], coordinates_bohr=coords.tolist(),
-                     nuclear_gradient_rms=float(np.sqrt(np.mean((chart.cartesian_basis @ gradient)**2))))
+                     energy_evaluations=evaluator.prior_evaluations + evaluator.evaluations,
+                     nuclear_gradient_rms=float(np.sqrt(np.mean(cartesian_gradient**2))),
+                     nuclear_gradient_max_abs=float(np.max(np.abs(cartesian_gradient))),
+                     step_control=diagnostics)
         state['points'].append(point)
         evaluator.info.update(iterations=point['iteration'], nuclear_gradient_rms=point['nuclear_gradient_rms'])
         evaluator.save('running', 'IRC path point saved')
@@ -251,19 +344,27 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
         reference_energy = evaluator.best['total_energy_hartree']
         gradient = state['gradient']
         size = state['next_step']
+        control = dict(requested_step=size, uphill_centers=0, inconsistent_stencils=0,
+                       full_gradients=0, secant_predictor=False, max_stencil_change=0.)
         if gradient is None:
-            while True:
+            while size >= step/128:
                 q = size * np.asarray(state['launch'])
                 try:
-                    point, trial_gradient = derivatives(q)
+                    point, trial_gradient, diagonal = derivatives(q, reference_energy)
                 except ElectronicConvergenceError as error:
                     size = retry_smaller_step(size, error)
+                    continue
+                if trial_gradient is None:
+                    control['uphill_centers'] += 1
                 else:
+                    control['full_gradients'] += 1
+                if trial_gradient is not None and (metric_inverse_root @ trial_gradient) @ q < 0:
                     break
-            if (point['total_energy_hartree'] >= reference_energy
-                    or (metric_inverse_root @ trial_gradient) @ q >= 0):
+                size *= .5
+            else:
                 return evaluator.best, False, 'IRC launch did not descend along the transition mode'
-            accept(q, point, trial_gradient, size, path_hessian)
+            control.update(accepted_step=size)
+            accept(q, point, trial_gradient, diagonal, size, path_hessian, control)
             continue
         gradient = np.asarray(gradient)
         if state['left_saddle'] and small_gradient(gradient):
@@ -272,6 +373,24 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
         tangent = downhill(gradient, metric)
         transform = np.linalg.solve(np.linalg.cholesky(metric).T, np.eye(chart.dimension))
         mass_gradient = metric_inverse_root @ gradient
+        previous_control = state['points'][-1].get('step_control', {})
+        reliable = previous_control.get('agreement', {}).get('reliable', False)
+        # After one shortened step, let the ball solver try the stationary
+        # point directly. Repeated fractional caps would approach it slowly.
+        allow_limit = state['left_saddle'] and reliable and not previous_control.get('newton_limited')
+        size, curvature = _step_limit(transform.T @ path_hessian @ transform,
+                                      transform.T @ mass_gradient, size, step/128, allow_limit)
+        control.update(curvature)
+        # The last Bofill update after a correction fits two nearby trials.
+        # Also fit the whole accepted displacement for the first prediction.
+        # Keep this extra update out of the accumulated path Hessian.
+        predictor = path_hessian
+        secant = state.get('accepted_secant')
+        if reliable and secant is not None:
+            predictor = bofill_update(path_hessian, np.asarray(secant['displacement']),
+                                      np.asarray(secant['gradient_change']))
+            control['secant_predictor'] = True
+        control['corrector_attempts'] = []
         while size >= step/128:
             radius = .5 * size
             pivot = position + radius * tangent
@@ -280,35 +399,83 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
             model_point, model_gradient = position, mass_gradient
             accepted = False
             electronic_error = None
-            for correction in range(4):
-                gradient_at_pivot = model_gradient + model @ (pivot-model_point)
-                radial = _quadratic_ball_step(transform.T @ model @ transform,
+            errors = []
+            attempt = dict(step=size, alignment_errors=errors)
+            control['corrector_attempts'].append(attempt)
+            for correction in range(_MAX_TRIALS):
+                proposal = predictor if correction == 0 else model
+                gradient_at_pivot = model_gradient + proposal @ (pivot-model_point)
+                radial = _quadratic_ball_step(transform.T @ proposal @ transform,
                                               transform.T @ gradient_at_pivot, radius, forward)
                 q = pivot + transform @ radial
                 if np.linalg.norm(q-position) < 1e-12:
+                    attempt['reason'] = 'zero_displacement'
                     break
                 try:
-                    point, trial_gradient = derivatives(q)
+                    point, trial_gradient, diagonal = derivatives(q, reference_energy)
                 except ElectronicConvergenceError as error:
                     electronic_error = error
+                    attempt['reason'] = 'electronic_failure'
+                    break
+                if trial_gradient is None:
+                    control['uphill_centers'] += 1
+                    attempt['reason'] = 'uphill'
+                    break
+                control['full_gradients'] += 1
+                change = _stencil_change(diagonal, state.get('stencil_diagonal'), initial_scale,
+                                         reference_energy, difference_step)
+                if change is not None:
+                    control['max_stencil_change'] = max(control['max_stencil_change'], change)
+                if change is not None and change > 8.:
+                    # A single displaced solve can switch electronic solutions.
+                    # Never fit that spike to the Hessian or certify an endpoint.
+                    control['inconsistent_stencils'] += 1
+                    attempt['reason'] = 'inconsistent_stencil'
+                    if evaluator.options.get('verbose'):
+                        print(f'IRC stencil curvature changed by {change:.3g} times the previous '
+                              'diagonal scale. Retrying from the accepted point.', flush=True)
                     break
                 trial_mass_gradient = metric_inverse_root @ trial_gradient
                 model = bofill_update(model, q-model_point, trial_mass_gradient-model_gradient)
                 model_point, model_gradient = q, trial_mass_gradient
                 force = -transform.T @ trial_mass_gradient
                 norm_product = np.linalg.norm(force) * np.linalg.norm(radial)
-                aligned = norm_product > 0 and radial @ force >= .995 * norm_product
+                projection = radial @ force
+                aligned = norm_product > 0 and projection >= _RADIAL_COSINE * norm_product
                 endpoint = state['left_saddle'] and small_gradient(trial_gradient)
                 on_sphere = np.linalg.norm(radial) >= radius * (1-1e-8)
-                if point['total_energy_hartree'] < reference_energy and (endpoint or (on_sphere and aligned)):
-                    next_step = min(step, size*1.5) if correction == 0 else size
-                    accept(q, point, trial_gradient, next_step, model)
+                alignment_error = None
+                if on_sphere and norm_product > 0:
+                    alignment_error = float(np.sqrt(max(0., 1. - projection/norm_product) / (1. - _RADIAL_COSINE)))
+                errors.append(alignment_error)
+                if endpoint or (on_sphere and aligned):
+                    attempt['reason'] = 'endpoint' if endpoint else 'aligned'
+                    delta = q - position
+                    delta_gradient = trial_mass_gradient - mass_gradient
+                    agreement = _model_agreement(path_hessian, mass_gradient, delta, delta_gradient,
+                                                 point['total_energy_hartree'] - reference_energy, transform)
+                    control.update(agreement=agreement, accepted_step=size, corrections=correction,
+                                   stencil_relative_change=change)
+                    next_step = _next_irc_step(size, step, control, previous_control)
+                    control['next_step'] = next_step
+                    # Use the extra fit only after repeated corrections.
+                    state['accepted_secant'] = None
+                    if correction >= 2:
+                        state['accepted_secant'] = dict(displacement=delta.tolist(),
+                                                        gradient_change=delta_gradient.tolist())
+                    accept(q, point, trial_gradient, diagonal, next_step, model, control)
                     accepted = True
+                    break
+                if not _continue_corrector(errors, can_shrink=size*.5 >= step/128):
+                    attempt['reason'] = 'stalled' if len(errors) == 3 else 'correction_limit'
                     break
             if accepted:
                 break
+            predictor = path_hessian
             size = retry_smaller_step(size, electronic_error) if electronic_error is not None else size * .5
         else:
+            if control['inconsistent_stencils']:
+                return evaluator.best, False, 'IRC step became too small after inconsistent energy-difference stencils'
             return evaluator.best, False, 'IRC step became too small before reaching a stationary endpoint'
     if state['left_saddle'] and small_gradient(np.asarray(state['gradient'])):
         return evaluator.best, True, 'IRC endpoint satisfies the projected nuclear gradient tolerance'

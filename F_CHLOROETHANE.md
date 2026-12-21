@@ -49,7 +49,7 @@ python -m "$driver" "$input" --geometry-method none \
   --no-second-order --second-order-backend analytic \
   --output "$results/seed.json"
 python -m "$driver" "$input" "${workers[@]}" "${electronic[@]}" \
-  --initial-json "$results/seed.json" --output "$results/ts.json"
+  --geometry-max-evaluations 10000 --initial-json "$results/seed.json" --output "$results/ts.json"
 ```
 
 The single point builds the seed with the simultaneous optimizer and an
@@ -71,12 +71,17 @@ Keep the basis, coordinate space and active-space selection from the search.
 
 ```bash
 ts="$results/ts.json"
+irc_input="$input"
+limits=(--geometry-max-iterations 400 --geometry-max-evaluations 30000)
+if [[ "$pathway" == anti_e2 ]]; then
+  irc_input="examples/inputs/f_chloroethane_anti_e2_irc.toml"
+  limits=()
+fi
 for direction in forward reverse; do
-  python -m "$driver" "$input" "${workers[@]}" "${electronic[@]}" \
+  python -m "$driver" "$irc_input" "${workers[@]}" "${limits[@]}" \
     --xyz "$ts" --initial-json "$ts" \
     --geometry-method irc --geometry-irc-direction "$direction" \
-    --geometry-irc-step 0.10 --geometry-max-iterations 400 \
-    --geometry-max-evaluations 30000 --output "$results/${direction}.json"
+    --geometry-irc-step 0.10 --output "$results/${direction}.json"
 done
 ```
 
@@ -91,6 +96,14 @@ when the projection spectrum still resolves it. The driver keeps the highest
 two occupied and highest one virtual modes when the projection gaps resolve
 those ranks. It records the sector thresholds and gaps when this selection is
 needed. The active space stays at four electrons in three basis functions.
+
+The [anti-E2 IRC input](examples/inputs/f_chloroethane_anti_e2_irc.toml)
+starts each electronic evaluation with first-order alternating optimization.
+On convergence failure, the anti-E2 driver enables both JAX second-order
+optimization and joint orbital and spin correction. Further retries with
+the same seed stay in the second-order stage. To start with both corrections
+as in the TS search, add `--second-order --joint-correction` to the IRC command.
+SN2 retains its simultaneous optimizer and analytic second-order fallback.
 
 For anti-E2, the driver can retry an alternating solve with the simultaneous
 optimizer, then enable the shared second-order metric retry. Local workers

@@ -31,7 +31,8 @@ def restart_candidate(system, C, Cs, error):
 
 
 def optimize_electronic(system, C, Cs, *, optimize_core, second_order, second_order_fallback,
-                        core_max_iterations, core_gradient_tolerance, optimizer_options, verbose):
+                        core_max_iterations, core_gradient_tolerance, optimizer_options, verbose,
+                        joint_correction_on_retry=False):
     """Return the usual electronic result, effective mode and retry record.
 
     A core failure may carry a reconstructed system whose orbital basis matches
@@ -46,6 +47,8 @@ def optimize_electronic(system, C, Cs, *, optimize_core, second_order, second_or
 
     def run(s, c, cs, enabled, capture=False):
         options = dict(optimizer_options, second_order=enabled)
+        if enabled and not second_order and joint_correction_on_retry:
+            options['joint_correction'] = True
         if optimize_core:
             from scgvb.optimization.core import optimize_core as relax_core
             return relax_core(s, c.copy(), cs.copy(), max_iterations=core_max_iterations,

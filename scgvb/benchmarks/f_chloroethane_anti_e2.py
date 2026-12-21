@@ -16,8 +16,9 @@ optimize_electronic = convergence.optimize_electronic
 
 def optimize_with_retry(system, C, Cs, **options):
     try:
-        return optimize_electronic(system, C, Cs, **options)
+        return optimize_electronic(system, C, Cs, joint_correction_on_retry=True, **options)
     except convergence.ElectronicConvergenceError as error:
+        first = getattr(error, 'second_order_fallback_info', {}) or {}
         method = options['optimizer_options']['optimization_method']
         if method != 'alternating' or not str(error).startswith('Alternating optimization'):
             raise
@@ -28,14 +29,16 @@ def optimize_with_retry(system, C, Cs, **options):
         print(f'Anti-E2 electronic retry: simultaneous solver from {source}', flush=True)
         try:
             result, second_order, info = optimize_electronic(
-                system, C, Cs, **dict(options, optimizer_options=optimizer))
+                system, C, Cs, **dict(options, second_order=True, optimizer_options=optimizer))
         except convergence.ElectronicConvergenceError as retry_error:
             retry_error.second_order_fallback_info = dict(
                 enabled=True, triggered=True, status='failed', retry_optimizer='simultaneous',
-                alternating_error=str(error), restart_source=source, retry_error=str(retry_error))
+                alternating_error=str(error), restart_source=source, retry_error=str(retry_error),
+                first_order_error=first.get('first_order_error'))
             raise
         info.update(triggered=True, status='converged',
-                    retry_optimizer='simultaneous', alternating_error=str(error), restart_source=source)
+                    retry_optimizer='simultaneous', alternating_error=str(error), restart_source=source,
+                    first_order_error=first.get('first_order_error'))
         return result, second_order, info
 
 
@@ -48,25 +51,43 @@ def optimize_with_adaptive_metric(system, C, Cs, **options):
     except convergence.ElectronicConvergenceError as error:
         C, Cs, source = convergence.restart_candidate(system, C, Cs, error)
         print(f'Anti-E2 metric retry from {source}', flush=True)
+        # Keep the second-order stage when expanding the metric for this seed.
+        first = getattr(error, 'second_order_fallback_info', {}) or {}
         optimizer['second_order_metric_retry'] = True
+        if not baseline['second_order']:
+            optimizer['joint_correction'] = True
+            baseline['second_order'] = True
         result, second_order, info = optimize_electronic(system, C, Cs, **baseline)
         info.update(triggered=True, status='converged',
-                    before_metric_retry_error=str(error), restart_source=source)
+                    before_metric_retry_error=str(error), restart_source=source,
+                    first_order_error=first.get('first_order_error'))
         return result, second_order, info
 
 
 def solve(atom, options):
     with patch.object(convergence, 'optimize_electronic', optimize_with_adaptive_metric):
-        return calculate(atom, **options)
+        result = calculate(atom, **options)
+    info = result['second_order_fallback']
+    calc = result['calculation']
+    info['final_second_order'] = calc['second_order']
+    if info.get('retry_optimizer') == 'simultaneous':
+        calc['joint_correction'] = False
+    elif not calc['second_order_requested']:
+        calc['joint_correction'] = calc['second_order']
+    return result
 
 
 def calculate_with_retry(atom, *, accepted_seed=None, retry_device=True, **options):
     if (options.get('active_space') != 'ao' or options.get('orbitals') != ORBITALS
             or options.get('ao_electrons') != 6 or options.get('ao_threshold') != 0.50
             or options.get('multiplicity') != 1 or options.get('optimize_core')
-            or not options.get('second_order')
             or not options.get('second_order_fallback')):
         raise ValueError('Electronic retry is restricted to the anti-E2 six-electron model')
+    if not options.get('second_order') and (
+            options.get('joint_correction') or options.get('optimization_method') != 'alternating'
+            or options.get('spin_solver') != 'projected'):
+        raise ValueError('First-order anti-E2 startup requires alternating optimization, '
+                         'projected spin and no initial joint correction')
     try:
         return solve(atom, options)
     except convergence.ElectronicConvergenceError as original:

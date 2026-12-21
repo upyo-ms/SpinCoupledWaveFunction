@@ -53,6 +53,7 @@ def build(output):
         'assets/ayatori-logo.png',
         'examples/legacy_generate_cube.py',
         'README.md','INPUT_FILE.md','ACTIVE_SPACE.md','HPC_README.md','MOLECULE_INTERFACE.md','GEOMETRY_OPTIMIZATION.md',
+        'F_CHLOROETHANE.md',
         'JAX_BACKEND.md','ORBITAL_VIEWER.md','PHYSICS_FIX.md',
         'SECOND_ORDER.md','CORE_RESPONSE.md','OPTIMIZATION_STATE_RETENTION.md',
         'requirements-base.txt','requirements-cpu.txt','requirements-gpu-cuda13.txt','requirements-geometry.txt',

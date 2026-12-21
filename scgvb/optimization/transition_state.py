@@ -10,12 +10,16 @@ import numpy as np
 from .coordinates import BOHR
 
 
-def central_derivatives(evaluator, chart, position, step, *, hessian=True):
+def central_derivatives(evaluator, chart, position, step, *, hessian=True,
+                        energy_ceiling=None, return_diagonal=False):
     """Return central state, gradient and optionally Hessian in a fixed chart.
 
     A complete Hessian uses 1 + 2*d*d energies, with diagonal probes shared
     with the gradient. Completed probes remain in the evaluator's disk cache
     when a budget or interruption stops the stencil partway through.
+    IRC callers can skip the stencil at or above an energy ceiling (both
+    derivatives then return None), or request just the diagonal alongside
+    the gradient without computing any mixed derivatives.
     """
     position = np.asarray(position, dtype=float)
     if position.shape != (chart.dimension,) or not np.isfinite(position).all():
@@ -24,6 +28,8 @@ def central_derivatives(evaluator, chart, position, step, *, hessian=True):
         raise ValueError('Numerical derivative step must be finite and positive')
     center = evaluator.evaluate(chart.to_cartesian(position), role='derivative_center')
     energy = center['total_energy_hartree']
+    if energy_ceiling is not None and energy >= energy_ceiling:
+        return center, None, None
 
     dimension = chart.dimension
     displacements = np.eye(dimension) * step
@@ -46,17 +52,21 @@ def central_derivatives(evaluator, chart, position, step, *, hessian=True):
 
     gradient = np.empty(dimension)
     curvature = np.zeros((dimension, dimension)) if hessian else None
+    if return_diagonal and not hessian:
+        curvature = np.empty(dimension)
     for index in range(dimension):
         plus, minus = displaced(), displaced()
         gradient[index] = (plus - minus) / (2 * step)
         if hessian:
             curvature[index, index] = (plus + minus) / step**2
+        elif return_diagonal:
+            curvature[index] = (plus + minus) / step**2
     if hessian:
         for i in range(dimension):
             for j in range(i):
                 mixed = (displaced() - displaced() - displaced() + displaced()) / (4 * step**2)
                 curvature[i, j] = curvature[j, i] = mixed
-    if not np.isfinite(gradient).all() or (hessian and not np.isfinite(curvature).all()):
+    if not np.isfinite(gradient).all() or (curvature is not None and not np.isfinite(curvature).all()):
         raise FloatingPointError('Nonfinite numerical nuclear derivatives')
     return center, gradient, curvature
 

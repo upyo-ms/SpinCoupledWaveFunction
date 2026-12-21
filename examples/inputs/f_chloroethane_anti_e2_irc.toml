@@ -1,0 +1,49 @@
+# Anti elimination of F- + CH3CH2Cl on the singlet surface.
+[molecule]
+xyz = "../../runs/f_chloroethane/anti_e2/ts.json"
+basis = "aug-cc-pvdz"
+charge = -1
+multiplicity = 1
+
+[calculation]
+backend = "jax"
+device = "cpu"
+energy_evaluation = "determinant"
+initial_guess = "hf"
+initial_spin_guess = "eigen"
+initial_json = "../../runs/f_chloroethane/anti_e2/ts.json"
+
+[active_space]
+# C-alpha--C-beta lies along x. The reaction plane is xy, with H7 abstracted.
+mode = "ao"
+orbitals = ["1 2py A", "2 2py A", "3 2py A", "4 3py A", "7 1s A"]
+ao_electrons = 6
+ao_threshold = 0.50
+optimize_core = false
+
+[optimizer]
+epsilon = 1e-8
+# Use the anti-E2 benchmark driver for joint correction on retry.
+method = "alternating"
+orbital_update = "wavefunction"
+spin_solver = "projected"
+orbital_micro_iterations = 2
+max_inner_iterations = 12
+joint_correction = false
+second_order = false
+second_order_backend = "jax"
+second_order_fallback = true
+
+[geometry]
+method = "irc"
+irc_direction = "reverse"
+irc_step = 0.10
+coordinates = "cartesian"
+difference_step = 0.005
+gradient_tolerance = 0.0001
+curvature_tolerance = 0.00001
+max_iterations = 800
+max_evaluations = 60000
+
+[output]
+path = "../../runs/f_chloroethane/anti_e2/reverse.json"

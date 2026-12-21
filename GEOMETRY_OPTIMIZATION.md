@@ -119,12 +119,60 @@ uses the configured CPU or GPU workers for the difference points.
 A step is shortened if the corrector fails to find a downhill point with a
 radial gradient. If electronic optimization fails while evaluating a trial,
 the integrator halves the step and retries from the last accepted point.
+
+The normal allowance at each pivot is four gradients including the initial
+prediction. For a point on the sphere, the alignment error is the distance
+between the unit radial and downhill force vectors divided by 0.1. An error
+of one corresponds to the acceptance cosine of 0.995. Three errors above
+three, with the third at least 90% of the larger of the first two, trigger
+an early retry if another halving is possible. After four trials, a strictly
+decreasing sequence of three errors can earn up to two further trials.
+The latest error must be at most 2.5, and extrapolating the recent geometric
+rate must predict an error of at most one within the remaining trials.
+The forecast uses the last two corrections for a two-trial horizon and the
+last correction for a one-trial horizon. Only a measured gradient can pass
+the alignment or endpoint test. Each halving resets the error history.
+
+An accepted initial prediction grows the next requested step by 50%.
+Two consecutive steps of equal requested and accepted size, each with one
+correction and a trusted model, allow 25% growth. Both rules respect the
+configured maximum and the subsequent Newton check.
+
+IRC evaluates the center first. A non-decreasing energy skips all displaced
+solves for that candidate. For a downhill center, the paired differences
+also give the diagonal curvature in the fixed Cartesian chart. A change
+larger than eight times the larger of the TS and previous diagonal scales
+(with a roundoff floor) triggers a shorter step before fitting the model.
+This is a numerical consistency check. Identifying the electronic state
+requires additional wavefunction information.
+
+The energy and gradient changes of each accepted step are compared with
+the prediction made before the corrector updated the Hessian. The model
+is trusted when the actual/predicted energy decrease is between 0.5 and 1.5
+and the gradient error is at most 0.25 times the sum of the initial, final
+and change norms in the local mass metric. After two or more corrections,
+a trusted whole-step secant supplements the next initial prediction.
+For a resolved positive-definite model with a Newton displacement aligned
+with the downhill tangent (cosine at least 0.8), the next step can be capped
+at 80% of the Newton distance. The usual minimum step is respected. The
+following step can try the stationary point directly. All accepted points
+still require a full numerical gradient and the usual descent and alignment
+or endpoint tests.
+
 `max_iterations` limits the number of additional accepted
 points per invocation. A stationary endpoint satisfies the projected gradient
 threshold after leaving the TS.
 
 The result's `geometry_optimization.irc_path` stores path lengths, energies,
-coordinates and nuclear gradients. The `_geometry.xyz` file contains the TS
+coordinates and nuclear gradients. Each accepted point also records
+`energy_evaluations` (cumulative), the actual arc increment and `step_control`.
+The latter gives trial counts, requested and accepted integration steps,
+and, after launch, the mass-weighted model eigenvalues at the start of the
+step, Newton distance when available, and prediction quality. The
+`corrector_attempts` list records each pivot's step, alignment errors
+(`null` when the angular test is undefined) and reason for stopping.
+`next_step` records the request before the next Newton check. The
+`_geometry.xyz` file contains the TS
 and the accepted path points. Resume with the original TS input, the same
 direction and `--geometry-restart-json h3-forward.json`. Keep the reported
 cache directories to reuse completed finite-difference calculations.
