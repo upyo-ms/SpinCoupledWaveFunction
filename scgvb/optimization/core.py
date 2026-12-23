@@ -15,6 +15,35 @@ from scgvb.energy.determinants import make_ci_builder, check_determinant_size
 from scgvb.optimization.convergence import ElectronicConvergenceError, restart_candidate
 
 
+def _orbital_gradient_norm(packed_norm):
+    """Convert PySCF's packed norm to the norm of dE/d(kappa)."""
+    return float(2 * packed_norm)
+
+
+def _install_scgvb_logging(mc):
+    """Report each SCGVB solve on this optimizer's stream, including initialization."""
+    solve = mc.casci
+
+    def logged_solve(mo_coeff, ci0=None, eris=None, verbose=None, envs=None):
+        result = solve(mo_coeff, ci0, eris, verbose, envs)
+        energy, _, ci = result
+        try:
+            spin = '  S^2 = %.7f' % mc.fcisolver.spin_square(ci, mc.ncas, mc.nelecas)[0]
+        except NotImplementedError:
+            spin = ''
+        if not envs or 'imacro' not in envs:
+            logger.info(mc, 'Initial SCGVB E = %#.15g%s', energy, spin)
+        else:
+            logger.info(mc, 'macro iter %3d (%3d JK  %3d micro), SCGVB E = %#.15g  dE = % .8e%s',
+                        envs['imacro'], envs['njk'], envs['imicro'] + 1,
+                        energy, energy - envs['elast'], spin)
+            logger.info(mc, '               |orbital gradient|=%.10e  |ddm|=%.3g  |maxRot[o]|=%.3g',
+                        _orbital_gradient_norm(envs['norm_gorb']), envs['norm_ddm'], envs['max_offdiag_u'])
+        return result
+
+    mc.casci = logged_solve
+
+
 def _unit_ah_seed(seed):
     """Normalize a Davidson basis vector without squaring its original scale."""
     if seed is None:
@@ -105,7 +134,7 @@ def _gradient_aware_step_control(mc):
         limit = min(float(limit), maximum)
         record = dict(macro_iteration=int(env.get('imacro', 0)), action=action,
                       energy_change_hartree=delta,
-                      orbital_gradient_norm=None if packed_gradient is None else float(2 * packed_gradient),
+                      orbital_gradient_norm=None if packed_gradient is None else _orbital_gradient_norm(packed_gradient),
                       previous_max_stepsize=previous, max_stepsize=limit)
         history.append(record)
         mc._max_stepsize = limit
@@ -214,7 +243,7 @@ def optimize_core(system, C, Cs, *, max_iterations=50, gradient_tolerance=1e-6,
     n_frozen = int(space.metadata.get('frozen_inactive_orbitals', 0))
     mc.frozen = list(range(n_frozen)) if n_frozen else None
     mc.mo_coeff = mo
-    mc.verbose = 4 if verbose else 0
+    mc.verbose = logger.INFO if verbose else logger.QUIET
     mc.canonicalization = False  # Do not change the basis of the returned C/Cs.
     mc.internal_rotation = False
     mc.max_cycle_macro = max_iterations
@@ -230,6 +259,8 @@ def optimize_core(system, C, Cs, *, max_iterations=50, gradient_tolerance=1e-6,
     ah_step_history = _gradient_aware_step_control(mc)
     solver = SCGVBSolver(system, C, Cs, optimizer_options or {})
     mc.fcisolver = solver
+    if verbose:
+        _install_scgvb_logging(mc)
     response_history = None
     if core_response:
         from scgvb.optimization.core_response import install_core_response
@@ -265,11 +296,13 @@ def optimize_core(system, C, Cs, *, max_iterations=50, gradient_tolerance=1e-6,
             diagnostics.inactive = env['mo'][:, :ncore].copy()
             diagnostics.macro = int(env['imacro'])
             diagnostics.snapshot(system, 'orbital_update',
-                                 orbital_gradient_norm=float(2 * env['norm_gorb']),
+                                 orbital_gradient_norm=_orbital_gradient_norm(env['norm_gorb']),
                                  rotation_norm=float(env['norm_t']))
     try:
         converged, energy, _, ci, mo, _ = mc2step.kernel(
             mc, mo, tol=mc.conv_tol, conv_tol_grad=mc.conv_tol_grad, dump_chk=False,
+            # Keep driver warnings, but report energies and convergence ourselves.
+            verbose=min(mc.verbose, logger.NOTE),
             callback=diagnostic_callback if diagnostics is not None or capture_failure_state else None)
     except Exception as exc:
         if core_response:
@@ -279,13 +312,19 @@ def optimize_core(system, C, Cs, *, max_iterations=50, gradient_tolerance=1e-6,
         raise
     dm1, dm2 = solver.make_rdm12(ci, nact, mc.nelecas)
     gradient = mc.gen_g_hop(mo, 1, dm1, dm2, mc.ao2mo(mo))[0]
-    gradient_norm = float(2 * np.linalg.norm(gradient))
+    gradient_norm = _orbital_gradient_norm(np.linalg.norm(gradient))
+    macro_iterations = len(solver.history) - 1
+    count = f'{macro_iterations} macro iteration' + ('' if macro_iterations == 1 else 's')
+    final_check = f'|orbital gradient|={gradient_norm:.10e}, tolerance={gradient_tolerance:g}'
     if not converged or not np.isfinite(gradient_norm) or gradient_norm > gradient_tolerance:
         if diagnostics is not None:
             diagnostics.snapshot(system, 'core_failure', orbital_gradient_norm=gradient_norm,
                                  error='Core orbital optimization did not converge')
-        error = ElectronicConvergenceError(f'Core orbital optimization did not converge in {max_iterations} '
-                                          f'macro iterations (orbital gradient norm={gradient_norm:g})')
+        reason = 'final gradient check failed' if converged else 'macro iteration limit reached'
+        message = (f'SCGVB core optimization did not converge after {count} '
+                   f'({reason}, limit={max_iterations}, {final_check})')
+        logger.info(mc, '%s', message)
+        error = ElectronicConvergenceError(message)
         if capture_failure_state:
             attach_restart(error, mo, 'core_outer_failure')
         raise error
@@ -320,12 +359,13 @@ def optimize_core(system, C, Cs, *, max_iterations=50, gradient_tolerance=1e-6,
     total = e / norm + final.energy_nuc + final.inactive_energy
     if abs(total - energy) > 1e-8:
         raise RuntimeError('Relaxed-core energy failed independent integral reconstruction')
+    logger.info(mc, 'SCGVB core optimization converged in %s (%s)', count, final_check)
     info = {'converged': True, 'orbital_gradient_norm': gradient_norm,
             'orbital_gradient_tolerance': gradient_tolerance,
             'max_macro_iterations': max_iterations,
             'energy_tolerance_hartree': mc.conv_tol,
             'initial_fixed_core_energy_hartree': solver.history[0]['energy_hartree'],
-            'macro_iterations': len(solver.history) - 1, 'history': solver.history,
+            'macro_iterations': macro_iterations, 'history': solver.history,
             'ah_seed_normalization': True, 'ah_seed_history': ah_seed_history,
             'ah_step_control': 'gradient_aware', 'ah_step_history': ah_step_history,
             'inactive_occupations': [2.] * ncore,

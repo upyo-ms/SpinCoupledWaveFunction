@@ -29,6 +29,12 @@ Active SCGVB orbitals are not constrained to be mutually orthogonal.
 `--core-gradient-tolerance` sets the 2-norm tolerance of the energy gradient with respect to orbital rotations (default 1e-6).
 Inner physical gradients and normalization, and outer convergence, are all checked; failure is not returned as a converged result.
 JSON `core_optimization` records the initial frozen-core energy, iteration history, final orbital gradient, initial core coefficients, and double occupations.
+In verbose output, `Initial SCGVB E` is the total energy before the first orbital rotation.
+Each `macro iter` reports the updated `SCGVB E` and the orbital gradient used for that step.
+`|orbital gradient|` is the full rotation gradient norm, twice PySCF's packed norm,
+on the same scale as `core_gradient_tolerance`. The final check recomputes this norm
+at the returned orbitals, so the last macro and final values can differ.
+The convergence line reports the final value saved in `core_optimization.orbital_gradient_norm`.
 The usual orbital-coefficient fields contain optimized coefficients.
 
 NumPy/JAX and both energy evaluators are supported.
