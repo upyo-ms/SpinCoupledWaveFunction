@@ -117,8 +117,49 @@ energy differences verify the gradient and guide further corrections. The
 mass metric excludes rigid motion at the current geometry. The calculation
 uses the configured CPU or GPU workers for the difference points.
 A step is shortened if the corrector fails to find a downhill point with a
-radial gradient. If electronic optimization fails while evaluating a trial,
-the integrator halves the step and retries from the last accepted point.
+radial gradient. Failure of the center electronic solve also halves the
+integration step from the last accepted point.
+
+### Numerical differences along the IRC
+
+```toml
+[geometry]
+method = "irc"
+irc_direction = "forward"
+irc_step = 0.18
+irc_difference_mode = "adaptive"
+difference_step = 0.005
+irc_min_difference_step = 0.001
+```
+
+In the default `adaptive` mode each launch, prediction and correction uses
+the actual Cartesian distance `d = ||R_trial - R_last_accepted||₂` in Bohr.
+Both the displacement of a single probe in the orthonormal chart and this
+distance are unweighted. The mass-weighted pivot step has different units.
+The initial central difference spacing is
+`h = max(irc_min_difference_step, min(difference_step, d/3))`.
+The floor defaults to the smaller of 0.001 Bohr and `difference_step/5`.
+For example, a 0.00645 Bohr move gives a spacing of 0.00215 Bohr with the
+settings above. If `d` is below the floor, IRC stops with `not_converged`
+and retains the last accepted point. The independent integration step
+limit of `irc_step/128` still applies. Smaller spacings amplify energy
+errors in gradients as 1/h and in curvatures as 1/h².
+
+Adaptive IRC starts both signs from the same center. A failed projected
+core solve at a probe does not fall back to a fresh target core on that side.
+Electronic nonconvergence at a probe or a curvature spike interrupts the
+stencil after the current worker batch. The integrator tries one complete
+new stencil at the same center with `max(irc_min_difference_step, h/2)`
+if that reduces the spacing. If no retry is possible or the retry fails,
+the integrator shortens the IRC step. Incomplete and rejected derivatives
+cannot update the Hessian or certify an endpoint.
+
+For the former fixed spacing and target-core retry behavior, set
+`irc_difference_mode = "fixed"` and omit `irc_min_difference_step`.
+The CLI equivalents are `--geometry-irc-difference-mode` and
+`--geometry-irc-min-difference-step`. TS and minimum searches are unchanged.
+
+### Corrector and endpoint checks
 
 The normal allowance at each pivot is four gradients including the initial
 prediction. For a point on the sphere, the alignment error is the distance
@@ -142,9 +183,9 @@ IRC evaluates the center first. A non-decreasing energy skips all displaced
 solves for that candidate. For a downhill center, the paired differences
 also give the diagonal curvature in the fixed Cartesian chart. A change
 larger than eight times the larger of the TS and previous diagonal scales
-(with a roundoff floor) triggers a shorter step before fitting the model.
-This is a numerical consistency check. Identifying the electronic state
-requires additional wavefunction information.
+(with a roundoff floor for both spacings) rejects the stencil. Adaptive
+mode checks each completed pair, using the saved TS curvature at launch.
+This numerical test cannot establish wavefunction continuity on its own.
 
 The energy and gradient changes of each accepted step are compared with
 the prediction made before the corrector updated the Hessian. The model
@@ -171,7 +212,13 @@ and, after launch, the mass-weighted model eigenvalues at the start of the
 step, Newton distance when available, and prediction quality. The
 `corrector_attempts` list records each pivot's step, alignment errors
 (`null` when the angular test is undefined) and reason for stopping.
-`next_step` records the request before the next Newton check. The
+`next_step` records the request before the next Newton check.
+`step_control.cartesian_displacement_bohr` and `step_control.difference_step_bohr`
+give the accepted Cartesian chord and actual spacing. `step_control.stencils`
+lists attempted spacings, including retry reasons and the zero-based direction
+of a detected spike. The checkpoint retains the accepted spacing and any
+pending reduced-width retries. Keep the same difference settings and source
+version when restarting. The
 `_geometry.xyz` file contains the TS
 and the accepted path points. Resume with the original TS input, the same
 direction and `--geometry-restart-json h3-forward.json`. Keep the reported

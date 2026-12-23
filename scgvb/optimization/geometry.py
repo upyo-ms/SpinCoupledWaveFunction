@@ -32,7 +32,8 @@ def validate_geometry_options(*, method, coordinates, max_iterations, max_evalua
                               symmetry_operations=None, max_seconds=None,
                               freeze=None, set_values=None, constraint_tolerance=1e-7,
                               curvature_tolerance=1e-5, workers=1, backend='numpy', device=None,
-                              irc_direction='forward', irc_step=.1, worker_backend='local'):
+                              irc_direction='forward', irc_step=.1, worker_backend='local',
+                              irc_difference_mode='adaptive', irc_min_difference_step=None):
     for name, entries in [('freeze', freeze), ('set', set_values)]:
         if entries is not None and (not isinstance(entries, (list, tuple))
                                     or not all(isinstance(v, str) and v.strip() for v in entries)):
@@ -71,6 +72,13 @@ def validate_geometry_options(*, method, coordinates, max_iterations, max_evalua
             raise ValueError('IRC direction must be forward or reverse')
         if not np.isfinite(irc_step) or irc_step <= 0:
             raise ValueError('irc_step must be finite and positive')
+        if irc_difference_mode not in ('adaptive', 'fixed'):
+            raise ValueError('irc_difference_mode must be adaptive or fixed')
+        if irc_min_difference_step is not None:
+            if irc_difference_mode == 'fixed':
+                raise ValueError('irc_min_difference_step requires adaptive differences')
+            if not np.isfinite(irc_min_difference_step) or not 0 < irc_min_difference_step <= difference_step:
+                raise ValueError('IRC requires 0 < irc_min_difference_step <= difference_step')
     if max_seconds is not None and (not np.isfinite(max_seconds) or max_seconds <= 0):
         raise ValueError('geometry max_seconds must be finite and positive')
     for name, value in [('max_iterations', max_iterations), ('max_evaluations', max_evaluations)]:
@@ -221,7 +229,7 @@ class GeometryEvaluator:
         coordinates = x.tolist()
         # Keep this decision across checkpoint restarts. A failed projected
         # solve counts against the budget just like any other electronic solve.
-        target_core_retry = self.options.get('optimize_core') and any(
+        target_core_retry = self._allow_core_retry(role) and self.options.get('optimize_core') and any(
             entry.get('retry_with_target_core') and entry['coordinates_bohr'] == coordinates
             for entry in self.history)
         options = dict(self.options, project_relaxable_core=False) if target_core_retry else self.options
@@ -240,6 +248,11 @@ class GeometryEvaluator:
             print(f"Geometry electronic evaluation {record['evaluation']} started ({role})", flush=True)
         return options, record, start
 
+    def _allow_core_retry(self, role):
+        # A fresh target core on just one side can switch electronic branches.
+        # Adaptive IRC retries the symmetric stencil from its center instead.
+        return not (self.info.get('irc_difference_mode') == 'adaptive' and role == 'nuclear_difference')
+
     def _finish(self, x, record, start, receive, *, parallel=False):
         try:
             result = receive()
@@ -257,7 +270,8 @@ class GeometryEvaluator:
             record.update(message=str(exc), seconds=time.monotonic() - start)
             if getattr(exc, 'second_order_fallback_info', None) is not None:
                 record['second_order_fallback'] = exc.second_order_fallback_info
-            retry = 'initialization_retry' not in record and getattr(exc, 'retry_with_target_core', False)
+            retry = (self._allow_core_retry(record['role']) and 'initialization_retry' not in record
+                     and getattr(exc, 'retry_with_target_core', False))
             if retry:
                 record['retry_with_target_core'] = True
             self.history.append(record)
@@ -612,7 +626,7 @@ def optimize_geometry(atom, *, calculation_options=None, method='quasi-newton', 
                       symmetry_operations=None, restart_json=None, max_seconds=None,
                       freeze=None, set_values=None, constraint_tolerance=1e-7,
                       curvature_tolerance=1e-5, workers=1, irc_direction='forward', irc_step=.1,
-                      worker_backend='local', calculator_id=None):
+                      worker_backend='local', calculator_id=None, irc_difference_mode='adaptive', irc_min_difference_step=None):
     """Return a calculation result plus ``geometry_optimization`` status/history.
 
     ``output`` is checkpointed after each successful electronic solve. Budget,
@@ -635,7 +649,8 @@ def optimize_geometry(atom, *, calculation_options=None, method='quasi-newton', 
         freeze=freeze, set_values=set_values, constraint_tolerance=constraint_tolerance,
         curvature_tolerance=curvature_tolerance, workers=workers,
         backend=options.get('backend', 'numpy'), device=options.get('device'),
-        irc_direction=irc_direction, irc_step=irc_step, worker_backend=worker_backend)
+        irc_direction=irc_direction, irc_step=irc_step, worker_backend=worker_backend,
+        irc_difference_mode=irc_difference_mode, irc_min_difference_step=irc_min_difference_step)
     if method == 'bobyqa':
         try:
             import pybobyqa  # noqa: F401; fail before expensive electronic solves
@@ -727,6 +742,7 @@ def optimize_geometry(atom, *, calculation_options=None, method='quasi-newton', 
             from .irc import follow_irc
             result, converged, message = follow_irc(
                 evaluator, chart, mol, direction=irc_direction, step=irc_step,
+                difference_mode=irc_difference_mode, min_difference_step=irc_min_difference_step,
                 difference_step=difference_step, gradient_tolerance=gradient_tolerance,
                 curvature_tolerance=curvature_tolerance, max_iterations=max_iterations)
         elif chart.dimension == 0:

@@ -101,7 +101,7 @@ Omitted settings use existing CLI defaults. Key names use underscores.
 | `active_space` | `mode`, `pi_electrons`, `pi_normal_mode`, `frozen_core`, `inactive_mos`, `active_mos`, `optimize_core`, `orbitals`, `ao_electrons`, `ao_threshold` |
 | `optimizer` | `method`, `spin_overlap_cutoff`, `orbital_overlap_cutoff`, `orbital_micro_iterations`, `orbital_update`, `spin_solver`, `joint_correction`, `joint_correction_start`, `epsilon`, `max_outer_iterations`, `max_inner_iterations`, `core_max_iterations`, `core_gradient_tolerance`, `second_order`, `second_order_backend`, `second_order_fallback`, `second_order_metric_retry`, `core_response` (legacy alias), `max_permutation_pairs` |
 | `output` | `path`, `verbose` |
-| `geometry` | `method`, `coordinates`, `bonds`, `symmetry_operations`, `freeze`, `set`, `constraint_tolerance`, `restart_json`, `max_seconds`, `max_iterations`, `max_evaluations`, `workers`, `worker_backend`, `difference_step`, `gradient_tolerance`, `curvature_tolerance`, `energy_tolerance`, `step_tolerance`, `trust_radius`, `max_radius`, `final_radius`, `irc_direction`, `irc_step` |
+| `geometry` | `method`, `coordinates`, `bonds`, `symmetry_operations`, `freeze`, `set`, `constraint_tolerance`, `restart_json`, `max_seconds`, `max_iterations`, `max_evaluations`, `workers`, `worker_backend`, `difference_step`, `gradient_tolerance`, `curvature_tolerance`, `energy_tolerance`, `step_tolerance`, `trust_radius`, `max_radius`, `final_radius`, `irc_direction`, `irc_step`, `irc_difference_mode`, `irc_min_difference_step` |
 
 `geometry.workers` (CLI `--geometry-workers`) sets the number of simultaneous
 displacement processes for quasi-Newton, transition-state or IRC numerical
@@ -125,7 +125,10 @@ check; it does not apply to minimum searches. See
 for limitations, output and restart behavior.
 Use `method = "irc"` to follow a saved TS in the same electronic and nuclear
 coordinate model. Set `irc_direction` to `"forward"` or `"reverse"` and
-`irc_step` in Bohr sqrt(amu). See [IRC setup and restart](GEOMETRY_OPTIMIZATION.md#intrinsic-reaction-coordinate).
+`irc_step` in Bohr sqrt(amu). In the default `irc_difference_mode = "adaptive"`,
+`difference_step` caps the spacing in Bohr and `irc_min_difference_step`
+sets its floor (default `min(0.001, difference_step/5)`). Use `"fixed"` without
+a floor for the earlier behavior. See [IRC setup and restart](GEOMETRY_OPTIMIZATION.md#intrinsic-reaction-coordinate).
 BOBYQA accepts `coordinates = "symmetry"` with a string list of Cartesian
 `symmetry_operations`, for example `["-x,y,z", "x,-y,z", "x,y,-z"]` for D2h.
 `geometry.restart_json` resumes a saved geometry checkpoint, including its

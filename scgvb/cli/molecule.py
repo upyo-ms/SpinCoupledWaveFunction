@@ -298,6 +298,10 @@ def main(argv=None):
     parser.add_argument('--geometry-irc-direction', choices=('forward', 'reverse'), default='forward',
                         help='Follow one sign of the transition mode; use a separate output for each branch')
     parser.add_argument('--geometry-irc-step', type=float, default=.1, help='Maximum IRC step in Bohr sqrt(amu)')
+    parser.add_argument('--geometry-irc-difference-mode', choices=('adaptive', 'fixed'), default='adaptive',
+                        help='Scale IRC difference spacing with the trial Cartesian displacement or keep it fixed')
+    parser.add_argument('--geometry-irc-min-difference-step', type=float,
+                        help='Lower bound on adaptive IRC difference spacing in Bohr')
     parser.add_argument('--geometry-coordinates', choices=('auto', 'dlc', 'tric', 'cartesian', 'symmetry'), default='auto')
     parser.add_argument('--geometry-symmetry-operations', action='append',
                         help='Repeat generators, e.g. --geometry-symmetry-operations=-x,y,z')
@@ -394,7 +398,9 @@ def main(argv=None):
                 constraint_tolerance=args.geometry_constraint_tolerance,
                 curvature_tolerance=args.geometry_curvature_tolerance, workers=args.geometry_workers,
                 backend=args.backend, device=args.device, irc_direction=args.geometry_irc_direction,
-                irc_step=args.geometry_irc_step, worker_backend=args.geometry_worker_backend)
+                irc_step=args.geometry_irc_step, worker_backend=args.geometry_worker_backend,
+                irc_difference_mode=args.geometry_irc_difference_mode,
+                irc_min_difference_step=args.geometry_irc_min_difference_step)
         elif (args.geometry_restart_json is not None or args.geometry_symmetry_operations
               or args.geometry_freeze or args.geometry_set or args.geometry_workers != 1
               or args.geometry_worker_backend != 'local'):
@@ -566,6 +572,8 @@ def main(argv=None):
                 constraint_tolerance=args.geometry_constraint_tolerance,
                 curvature_tolerance=args.geometry_curvature_tolerance, workers=args.geometry_workers,
                 irc_direction=args.geometry_irc_direction, irc_step=args.geometry_irc_step,
+                irc_difference_mode=args.geometry_irc_difference_mode,
+                irc_min_difference_step=args.geometry_irc_min_difference_step,
                 worker_backend=args.geometry_worker_backend)
         if provenance is not None:
             result['input_file'] = provenance

@@ -30,7 +30,17 @@ def central_derivatives(evaluator, chart, position, step, *, hessian=True,
     energy = center['total_energy_hartree']
     if energy_ceiling is not None and energy >= energy_ceiling:
         return center, None, None
+    return central_stencil(evaluator, chart, position, step, center, hessian=hessian,
+                           return_diagonal=return_diagonal)
 
+
+def central_stencil(evaluator, chart, position, step, center, *, hessian=False,
+                    return_diagonal=True, check_pair=None):
+    """Use one converged center and one spacing for all symmetric pairs.
+
+    A pair check can interrupt the iterator before scheduling the next batch.
+    """
+    energy = center['total_energy_hartree']
     dimension = chart.dimension
     displacements = np.eye(dimension) * step
 
@@ -61,6 +71,8 @@ def central_derivatives(evaluator, chart, position, step, *, hessian=True,
             curvature[index, index] = (plus + minus) / step**2
         elif return_diagonal:
             curvature[index] = (plus + minus) / step**2
+            if check_pair is not None:
+                check_pair(index, curvature[index])
     if hessian:
         for i in range(dimension):
             for j in range(i):

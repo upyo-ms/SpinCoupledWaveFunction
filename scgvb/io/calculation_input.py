@@ -26,7 +26,7 @@ SECTIONS = {
                   freeze=list, set=list, constraint_tolerance=float,
                   restart_json=str, max_seconds=float, max_iterations=int, max_evaluations=int, workers=int,
                   worker_backend=str,
-                  irc_direction=str, irc_step=float,
+                  irc_direction=str, irc_step=float, irc_difference_mode=str, irc_min_difference_step=float,
                   difference_step=float, curvature_tolerance=float, gradient_tolerance=float, energy_tolerance=float,
                   step_tolerance=float, trust_radius=float, max_radius=float, final_radius=float).items()},
 }

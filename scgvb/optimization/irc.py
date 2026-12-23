@@ -10,7 +10,7 @@ from scipy.optimize import brentq
 
 from .convergence import ElectronicConvergenceError
 from .coordinates import BOHR
-from .transition_state import bofill_update, central_derivatives
+from .transition_state import bofill_update, central_stencil
 
 
 def read_irc_start(mol, chart, source, options, curvature_tolerance):
@@ -171,15 +171,50 @@ def _step_limit(hessian, gradient, requested, minimum, trusted):
     return requested, info
 
 
-def _stencil_change(diagonal, previous, initial_scale, energy, difference_step):
-    """Detect large changes in the paired energy differences at fixed spacing."""
-    if previous is None:
-        return None
-    # Below this scale, roundoff in the difference of absolute energies
-    # dominates a relative curvature test.
-    noise = 64 * np.finfo(float).eps * max(1., abs(energy)) / difference_step**2
-    scale = max(np.max(np.abs(previous)), initial_scale, noise)
-    return float(np.max(np.abs(diagonal - previous)) / scale)
+class _InconsistentStencil(Exception):
+    """One or more curvature components changed discontinuously."""
+
+
+class _ResolutionLimit(Exception):
+    """A trial is closer than the smallest permitted difference displacement."""
+
+
+def _difference_spacing(distance, maximum, minimum):
+    """Both the Cartesian chord and the orthonormal chart spacing are in Bohr."""
+    if minimum is None:
+        return maximum
+    if distance < minimum:
+        raise _ResolutionLimit(f'IRC Cartesian displacement {distance:.8g} Bohr is below the '
+                               f'difference floor {minimum:.8g} Bohr. Endpoint not verified.')
+    return max(minimum, min(maximum, distance / 3))
+
+
+def _checked_stencil(evaluator, chart, x, center, h, previous, scale, record, adaptive):
+    """Reject spikes as pairs arrive, before the gradient can update the model."""
+    change = None
+
+    def check_pair(index, curvature):
+        nonlocal change
+        if previous is None:
+            return
+        relative = float(abs(curvature - previous[index]) / scale)
+        change = max(change or 0., relative)
+        if adaptive and relative > 8.:
+            record.update(direction_index=index, relative_change=relative)
+            raise _InconsistentStencil
+
+    result = central_stencil(evaluator, chart, x, h, center, check_pair=check_pair)
+    record['relative_change'] = change
+    if change is not None and change > 8.:
+        raise _InconsistentStencil
+    return result
+
+
+def _record_stencil(control, record):
+    control['stencils'].append(record)
+    if record.get('reason') == 'inconsistent_stencil':
+        control['inconsistent_stencils'] += 1
+    control['max_stencil_change'] = max(control['max_stencil_change'], record.get('relative_change') or 0.)
 
 
 _RADIAL_COSINE = .995
@@ -225,7 +260,8 @@ def _next_irc_step(size, maximum, current, previous):
 
 
 def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
-               gradient_tolerance, curvature_tolerance, max_iterations):
+               gradient_tolerance, curvature_tolerance, max_iterations,
+               difference_mode='adaptive', min_difference_step=None):
     """Follow one branch using a Gonzalez–Schlegel half-step pivot.
 
     The local affine chart removes rigid motions using the mass metric at
@@ -235,10 +271,16 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
     source, hessian = read_irc_start(mol, chart, evaluator.initial_state,
                                    evaluator.options, curvature_tolerance)
     initial_scale = float(np.max(np.abs(np.diag(hessian))))
+    adaptive = difference_mode == 'adaptive'
+    if adaptive and min_difference_step is None:
+        # Leave room for reduction even with the CLI's 0.001 Bohr maximum.
+        min_difference_step = min(.001, difference_step / 5)
     source_digest = hashlib.sha256(json.dumps(source, sort_keys=True, allow_nan=False).encode()).hexdigest()
     settings = dict(source_sha256=source_digest, direction=direction, max_step_bohr_sqrt_amu=step,
                     difference_step_bohr=difference_step, gradient_tolerance=gradient_tolerance,
                     curvature_tolerance=curvature_tolerance)
+    if adaptive:
+        settings.update(irc_difference_mode=difference_mode, irc_min_difference_step_bohr=min_difference_step)
     state = evaluator.irc_state
     if evaluator.best is not None:
         if state is None or state.get('settings') != settings:
@@ -276,14 +318,69 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
                        atol=1e-9, rtol=0):
         raise ValueError('IRC checkpoint does not match the last accepted geometry')
     evaluator.info.update(irc_direction=direction, irc_step_bohr_sqrt_amu=step,
+                          irc_difference_mode=difference_mode, irc_min_difference_step_bohr=min_difference_step,
                           convergence_criterion='downhill_endpoint_projected_gradient',
                           trajectory_selection='accepted_irc_points', irc_path=state['points'],
                           iterations=state['points'][-1]['iteration'])
     evaluator.save('running', 'IRC path point saved')
 
-    def derivatives(q, ceiling):
-        return central_derivatives(evaluator, chart, metric_inverse_root @ q, difference_step,
-                                   hessian=False, return_diagonal=True, energy_ceiling=ceiling)
+    def derivatives(q, ceiling, control):
+        state.pop('current_stencil', None)
+        x = metric_inverse_root @ q
+        coords = chart.to_cartesian(x)
+        distance = float(np.linalg.norm(coords - evaluator.best_coords))
+        h = _difference_spacing(distance, difference_step, min_difference_step)
+        center = evaluator.evaluate(coords, role='derivative_center')
+        if center['total_energy_hartree'] >= ceiling:
+            return center, None, None
+
+        previous = state.get('stencil_diagonal')
+        if previous is None and adaptive:
+            previous = np.diag(hessian)
+        reference_scale = max(initial_scale, np.max(np.abs(previous)) if previous is not None else 0.)
+        previous_h = state.get('stencil_step_bohr', difference_step)
+        if state['gradient'] is None:
+            previous_h = source['geometry_optimization'].get('difference_step_bohr', difference_step)
+        # Replaying the path after interruption must skip failed widths even
+        # when a failed electronic solve has no entry in the energy cache.
+        key = hashlib.sha256(coords.tobytes()).hexdigest()
+        retries = state.setdefault('stencil_retries', {})
+        if key in retries:
+            _record_stencil(control, retries[key])
+            h = retries[key]['retry_step_bohr']
+        while True:
+            record = dict(displacement_bohr=distance, difference_step_bohr=h)
+            state['current_stencil'] = record
+            if evaluator.options.get('verbose'):
+                print(f'IRC {direction} trial {len(state["points"])} Cartesian displacement={distance:.8g} '
+                      f'Bohr, h={h:.8g} Bohr', flush=True)
+            # Curvatures are in Eh/Bohr². Use the noisier of the two spacings.
+            noise = 64 * np.finfo(float).eps * max(1., abs(ceiling)) / min(h, previous_h)**2
+            scale = max(reference_scale, noise)
+            try:
+                result = _checked_stencil(evaluator, chart, x, center, h, previous, scale, record, adaptive)
+            except (_InconsistentStencil, ElectronicConvergenceError) as error:
+                inconsistent = isinstance(error, _InconsistentStencil)
+                record['reason'] = 'inconsistent_stencil' if inconsistent else 'electronic_failure'
+                _record_stencil(control, record)
+                if inconsistent and evaluator.options.get('verbose'):
+                    print(f"IRC rejected stencil with relative curvature change "
+                          f"{record['relative_change']:.5g}", flush=True)
+                # Bound the extra cost to one complete retry per candidate.
+                if not adaptive or key in retries or h <= min_difference_step:
+                    raise
+                h = max(min_difference_step, .5 * h)
+                record['retry_step_bohr'] = h
+                retries[key] = record
+                message = f"IRC {record['reason']}. Retrying symmetric differences at h={h:.8g} Bohr"
+                evaluator.save('running', message)
+                if evaluator.options.get('verbose'):
+                    print(message, flush=True)
+                continue
+            _record_stencil(control, record)
+            control.update(difference_step_bohr=h, cartesian_displacement_bohr=distance,
+                           stencil_relative_change=record['relative_change'])
+            return result
 
     def retry_smaller_step(size, error):
         reduced = .5 * size
@@ -321,8 +418,11 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
         position = q
         path_hessian = updated_hessian
         state.update(position=q.tolist(), gradient=gradient.tolist(), next_step=next_step,
+                     stencil_step_bohr=diagnostics['difference_step_bohr'],
                      stencil_diagonal=diagonal.tolist(),
                      path_hessian=path_hessian.tolist())
+        state.pop('current_stencil', None)
+        state.pop('stencil_retries', None)
         if not small_gradient(gradient):
             state['left_saddle'] = True
         cartesian_gradient = chart.cartesian_basis @ gradient
@@ -345,12 +445,17 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
         gradient = state['gradient']
         size = state['next_step']
         control = dict(requested_step=size, uphill_centers=0, inconsistent_stencils=0,
-                       full_gradients=0, secant_predictor=False, max_stencil_change=0.)
+                       full_gradients=0, secant_predictor=False, max_stencil_change=0., stencils=[])
         if gradient is None:
             while size >= step/128:
                 q = size * np.asarray(state['launch'])
                 try:
-                    point, trial_gradient, diagonal = derivatives(q, reference_energy)
+                    point, trial_gradient, diagonal = derivatives(q, reference_energy, control)
+                except _ResolutionLimit as error:
+                    return evaluator.best, False, str(error)
+                except _InconsistentStencil:
+                    size *= .5
+                    continue
                 except ElectronicConvergenceError as error:
                     size = retry_smaller_step(size, error)
                     continue
@@ -362,6 +467,8 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
                     break
                 size *= .5
             else:
+                if control['inconsistent_stencils']:
+                    return evaluator.best, False, 'IRC launch failed after inconsistent energy-difference stencils'
                 return evaluator.best, False, 'IRC launch did not descend along the transition mode'
             control.update(accepted_step=size)
             accept(q, point, trial_gradient, diagonal, size, path_hessian, control)
@@ -412,7 +519,12 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
                     attempt['reason'] = 'zero_displacement'
                     break
                 try:
-                    point, trial_gradient, diagonal = derivatives(q, reference_energy)
+                    point, trial_gradient, diagonal = derivatives(q, reference_energy, control)
+                except _ResolutionLimit as error:
+                    return evaluator.best, False, str(error)
+                except _InconsistentStencil:
+                    attempt['reason'] = 'inconsistent_stencil'
+                    break
                 except ElectronicConvergenceError as error:
                     electronic_error = error
                     attempt['reason'] = 'electronic_failure'
@@ -422,19 +534,6 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
                     attempt['reason'] = 'uphill'
                     break
                 control['full_gradients'] += 1
-                change = _stencil_change(diagonal, state.get('stencil_diagonal'), initial_scale,
-                                         reference_energy, difference_step)
-                if change is not None:
-                    control['max_stencil_change'] = max(control['max_stencil_change'], change)
-                if change is not None and change > 8.:
-                    # A single displaced solve can switch electronic solutions.
-                    # Never fit that spike to the Hessian or certify an endpoint.
-                    control['inconsistent_stencils'] += 1
-                    attempt['reason'] = 'inconsistent_stencil'
-                    if evaluator.options.get('verbose'):
-                        print(f'IRC stencil curvature changed by {change:.3g} times the previous '
-                              'diagonal scale. Retrying from the accepted point.', flush=True)
-                    break
                 trial_mass_gradient = metric_inverse_root @ trial_gradient
                 model = bofill_update(model, q-model_point, trial_mass_gradient-model_gradient)
                 model_point, model_gradient = q, trial_mass_gradient
@@ -454,8 +553,7 @@ def follow_irc(evaluator, chart, mol, *, direction, step, difference_step,
                     delta_gradient = trial_mass_gradient - mass_gradient
                     agreement = _model_agreement(path_hessian, mass_gradient, delta, delta_gradient,
                                                  point['total_energy_hartree'] - reference_energy, transform)
-                    control.update(agreement=agreement, accepted_step=size, corrections=correction,
-                                   stencil_relative_change=change)
+                    control.update(agreement=agreement, accepted_step=size, corrections=correction)
                     next_step = _next_irc_step(size, step, control, previous_control)
                     control['next_step'] = next_step
                     # Use the extra fit only after repeated corrections.
