@@ -136,8 +136,8 @@ In the default `adaptive` mode each launch, prediction and correction uses
 the actual Cartesian distance `d = ||R_trial - R_last_accepted||₂` in Bohr.
 Both the displacement of a single probe in the orthonormal chart and this
 distance are unweighted. The mass-weighted pivot step has different units.
-The initial central difference spacing is
-`h = max(irc_min_difference_step, min(difference_step, d/3))`.
+The first trial starts with `cap = difference_step`. Each candidate uses
+`h = max(irc_min_difference_step, min(cap, d/3))`.
 The floor defaults to the smaller of 0.001 Bohr and `difference_step/5`.
 For example, a 0.00645 Bohr move gives a spacing of 0.00215 Bohr with the
 settings above. If `d` is below the floor, IRC stops with `not_converged`
@@ -153,6 +153,21 @@ new stencil at the same center with `max(irc_min_difference_step, h/2)`
 if that reduces the spacing. If no retry is possible or the retry fails,
 the integrator shortens the IRC step. Incomplete and rejected derivatives
 cannot update the Hessian or certify an endpoint.
+
+After all pairs pass the curvature check, their spacing caps the next
+correction, even when the current candidate fails the radial alignment test.
+For example, if 0.004292 Bohr fails and 0.002146 Bohr succeeds, the next
+correction starts at most at 0.002146 Bohr. The chord limit can reduce it
+further. Failed or incomplete stencils never supply a successful spacing.
+
+The accepted spacing also caps the next path point. After two consecutive
+stable accepted points at the same reduced spacing, the next cap grows by
+25% up to `difference_step`. A stable point requires a trusted energy and
+gradient prediction, one pivot and no electronic or stencil retries.
+Multiple corrections at that pivot count as one point. A retry, a rejected
+pivot or an unreliable prediction resets the count. Each increase requires
+two more stable points before the next increase. The IRC integration step
+and the finite difference spacing recover independently.
 
 For the former fixed spacing and target-core retry behavior, set
 `irc_difference_mode = "fixed"` and omit `irc_min_difference_step`.
@@ -216,8 +231,11 @@ step, Newton distance when available, and prediction quality. The
 `step_control.cartesian_displacement_bohr` and `step_control.difference_step_bohr`
 give the accepted Cartesian chord and actual spacing. `step_control.stencils`
 lists attempted spacings, including retry reasons and the zero-based direction
-of a detected spike. The checkpoint retains the accepted spacing and any
-pending reduced-width retries. Keep the same difference settings and source
+of a detected spike. In adaptive mode, `next_difference_step_bohr` in
+`step_control` gives the next cap and `difference_stable_steps` gives the
+number of stable points carried towards the next increase (zero or one).
+The checkpoint retains these values, the accepted spacing and any pending
+reduced-width retries. Keep the same difference settings and source
 version when restarting. The
 `_geometry.xyz` file contains the TS
 and the accepted path points. Resume with the original TS input, the same
