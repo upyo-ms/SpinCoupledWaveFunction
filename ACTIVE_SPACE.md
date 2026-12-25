@@ -34,6 +34,13 @@ Each `macro iter` reports the updated `SCGVB E` and the orbital gradient used fo
 `|orbital gradient|` is the full rotation gradient norm, twice PySCF's packed norm,
 on the same scale as `core_gradient_tolerance`. The final check recomputes this norm
 at the returned orbitals, so the last macro and final values can differ.
+If the driver reports convergence but this finite norm still exceeds the tolerance,
+core optimization continues from the returned orbitals and SCGVB coefficients.
+The initial active solve is reused. All rotations count toward the same
+`core_max_iterations` limit. Three consecutive continuations without a lower
+best rechecked norm stop the calculation as unconverged.
+When continuation occurs, `core_optimization.gradient_continuations` records
+each triggering macro iteration, rechecked gradient norm and remaining budget.
 The convergence line reports the final value saved in `core_optimization.orbital_gradient_norm`.
 The usual orbital-coefficient fields contain optimized coefficients.
 

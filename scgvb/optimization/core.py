@@ -35,7 +35,7 @@ def _install_scgvb_logging(mc):
             logger.info(mc, 'Initial SCGVB E = %#.15g%s', energy, spin)
         else:
             logger.info(mc, 'macro iter %3d (%3d JK  %3d micro), SCGVB E = %#.15g  dE = % .8e%s',
-                        envs['imacro'], envs['njk'], envs['imicro'] + 1,
+                        len(mc.fcisolver.history) - 1, envs['njk'], envs['imicro'] + 1,
                         energy, energy - envs['elast'], spin)
             logger.info(mc, '               |orbital gradient|=%.10e  |ddm|=%.3g  |maxRot[o]|=%.3g',
                         _orbital_gradient_norm(envs['norm_gorb']), envs['norm_ddm'], envs['max_offdiag_u'])
@@ -132,7 +132,7 @@ def _gradient_aware_step_control(mc):
         else:
             limit, action = previous, 'hold_converged_plateau'
         limit = min(float(limit), maximum)
-        record = dict(macro_iteration=int(env.get('imacro', 0)), action=action,
+        record = dict(macro_iteration=len(history) + 1, action=action,
                       energy_change_hartree=delta,
                       orbital_gradient_norm=None if packed_gradient is None else _orbital_gradient_norm(packed_gradient),
                       previous_max_stepsize=previous, max_stepsize=limit)
@@ -209,6 +209,38 @@ class SCGVBSolver(fci.direct_spin1.FCISolver):
         return energy + ecore, ci
 
 
+def _run_core_segment(mc, mo, callback, resume):
+    """Re-enter the two-step driver without solving the same active state twice."""
+    mc.mo_coeff = mo
+    solve = mc.casci
+    if resume is not None:
+        # PySCF initializes each kernel call with casci before the first rotation.
+        # Reuse the exact energy and CI at this MO basis. The SCGVB solver still
+        # holds the matching C and Cs for the next rotated basis.
+        def reuse_initial(mo_coeff, ci0=None, eris=None, verbose=None, envs=None):
+            mc.casci = solve
+            if (envs and 'imacro' in envs) or not np.array_equal(mo_coeff, mo):
+                raise RuntimeError('Unexpected orbital update before core continuation')
+            return resume
+
+        mc.casci = reuse_initial
+    try:
+        return mc2step.kernel(
+            mc, mo, ci0=None if resume is None else resume[2],
+            tol=mc.conv_tol, conv_tol_grad=mc.conv_tol_grad, dump_chk=False,
+            # Keep driver warnings, but report energies and convergence ourselves.
+            verbose=min(mc.verbose, logger.NOTE), callback=callback)
+    finally:
+        if resume is not None:
+            mc.casci = solve
+
+
+def _final_orbital_gradient_norm(mc, mo, ci):
+    dm1, dm2 = mc.fcisolver.make_rdm12(ci, mc.ncas, mc.nelecas)
+    gradient = mc.gen_g_hop(mo, 1, dm1, dm2, mc.ao2mo(mo))[0]
+    return _orbital_gradient_norm(np.linalg.norm(gradient))
+
+
 def optimize_core(system, C, Cs, *, max_iterations=50, gradient_tolerance=1e-6,
                   optimizer_options=None, verbose=False, core_response=None, second_order=None,
                   capture_failure_state=False):
@@ -242,11 +274,9 @@ def optimize_core(system, C, Cs, *, max_iterations=50, gradient_tolerance=1e-6,
     # AO F targets occupy the leading inactive columns and remain fixed.
     n_frozen = int(space.metadata.get('frozen_inactive_orbitals', 0))
     mc.frozen = list(range(n_frozen)) if n_frozen else None
-    mc.mo_coeff = mo
     mc.verbose = logger.INFO if verbose else logger.QUIET
     mc.canonicalization = False  # Do not change the basis of the returned C/Cs.
     mc.internal_rotation = False
-    mc.max_cycle_macro = max_iterations
     mc.conv_tol = 1e-9
     # PySCF's packed orbital gradient is half dE/d(kappa) for its
     # antisymmetric rotation coordinates. Report/check the full derivative.
@@ -291,36 +321,70 @@ def optimize_core(system, C, Cs, *, max_iterations=50, gradient_tolerance=1e-6,
         nonlocal current_mo
         if capture_failure_state:
             current_mo = env['mo'].copy()
-        if diagnostics is not None and int(env['imacro']) != diagnostics.macro:
+        iteration = offset + int(env['imacro'])
+        if diagnostics is not None and iteration != diagnostics.macro:
             diagnostics.basis = env['mo'][:, ncore:ncore+nact].copy()
             diagnostics.inactive = env['mo'][:, :ncore].copy()
-            diagnostics.macro = int(env['imacro'])
+            diagnostics.macro = iteration
             diagnostics.snapshot(system, 'orbital_update',
                                  orbital_gradient_norm=_orbital_gradient_norm(env['norm_gorb']),
                                  rotation_norm=float(env['norm_t']))
-    try:
-        converged, energy, _, ci, mo, _ = mc2step.kernel(
-            mc, mo, tol=mc.conv_tol, conv_tol_grad=mc.conv_tol_grad, dump_chk=False,
-            # Keep driver warnings, but report energies and convergence ourselves.
-            verbose=min(mc.verbose, logger.NOTE),
-            callback=diagnostic_callback if diagnostics is not None or capture_failure_state else None)
-    except Exception as exc:
-        if core_response:
-            exc.core_response_history = deepcopy(response_history)
-        if capture_failure_state and isinstance(exc, ElectronicConvergenceError):
-            attach_restart(exc, current_mo, 'core_inner_failure')
-        raise
-    dm1, dm2 = solver.make_rdm12(ci, nact, mc.nelecas)
-    gradient = mc.gen_g_hop(mo, 1, dm1, dm2, mc.ao2mo(mo))[0]
-    gradient_norm = _orbital_gradient_norm(np.linalg.norm(gradient))
-    macro_iterations = len(solver.history) - 1
+
+    callback = diagnostic_callback if diagnostics is not None or capture_failure_state else None
+    continuations = []
+    resume = None
+    macro_iterations = 0
+    best_gradient = np.inf
+    stalled = 0
+    while True:
+        offset = macro_iterations
+        mc.max_cycle_macro = max_iterations - offset
+        try:
+            converged, energy, e_cas, ci, mo, _ = _run_core_segment(mc, mo, callback, resume)
+        except Exception as exc:
+            if core_response:
+                exc.core_response_history = deepcopy(response_history)
+            if capture_failure_state and isinstance(exc, ElectronicConvergenceError):
+                attach_restart(exc, current_mo, 'core_inner_failure')
+            raise
+        # One initial SCGVB solve, then exactly one per orbital rotation.
+        macro_iterations = len(solver.history) - 1
+        gradient_norm = _final_orbital_gradient_norm(mc, mo, ci)
+        if not converged:
+            reason = 'macro iteration limit reached'
+            break
+        if not np.isfinite(gradient_norm):
+            reason = 'nonfinite final orbital gradient'
+            break
+        if gradient_norm <= gradient_tolerance:
+            reason = None
+            break
+        if macro_iterations >= max_iterations or macro_iterations <= offset:
+            reason = 'final gradient check failed'
+            break
+        if gradient_norm < best_gradient:
+            best_gradient = gradient_norm
+            stalled = 0
+        else:
+            stalled += 1
+            if stalled >= 3:
+                reason = 'final gradient check stalled after 3 continuations without improvement'
+                break
+        remaining = max_iterations - macro_iterations
+        continuations.append(dict(macro_iteration=macro_iterations,
+                                  orbital_gradient_norm=gradient_norm,
+                                  remaining_macro_iterations=remaining))
+        logger.info(mc, 'Continuing SCGVB core optimization after macro %d: '
+                    '|orbital gradient|=%.10e, tolerance=%g, remaining=%d',
+                    macro_iterations, gradient_norm, gradient_tolerance, remaining)
+        resume = energy, e_cas, ci
+
     count = f'{macro_iterations} macro iteration' + ('' if macro_iterations == 1 else 's')
     final_check = f'|orbital gradient|={gradient_norm:.10e}, tolerance={gradient_tolerance:g}'
-    if not converged or not np.isfinite(gradient_norm) or gradient_norm > gradient_tolerance:
+    if reason is not None:
         if diagnostics is not None:
             diagnostics.snapshot(system, 'core_failure', orbital_gradient_norm=gradient_norm,
                                  error='Core orbital optimization did not converge')
-        reason = 'final gradient check failed' if converged else 'macro iteration limit reached'
         message = (f'SCGVB core optimization did not converge after {count} '
                    f'({reason}, limit={max_iterations}, {final_check})')
         logger.info(mc, '%s', message)
@@ -372,6 +436,8 @@ def optimize_core(system, C, Cs, *, max_iterations=50, gradient_tolerance=1e-6,
             'frozen_inactive_orbitals': n_frozen,
             'initial_inactive_orbital_coefficients': space.inactive.tolist(),
             'orbital_optimizer_device': 'cpu'}
+    if continuations:
+        info['gradient_continuations'] = continuations
     info['active_optimization_method'] = solver.optimizer_options.get('optimization_method', 'simultaneous')
     info['core_response'] = core_response
     info['second_order'] = second_order
